@@ -10,11 +10,16 @@ pub mod schema_drift;
 pub mod schema_mapping;
 pub mod incremental;
 pub mod transform;
+pub mod retention_preview;
+pub mod query_plan;
+pub mod tenant_retention;
 
 use std::fmt;
+use serde::{Deserialize, Serialize};
 
 /// Supported destination warehouses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WarehouseKind {
     BigQuery,
     Snowflake,
@@ -30,7 +35,7 @@ impl fmt::Display for WarehouseKind {
 }
 
 /// Configuration shared by all warehouse exporters.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarehouseExportConfig {
     pub kind: WarehouseKind,
     pub dataset_or_schema: String,
@@ -61,7 +66,7 @@ impl Default for WarehouseExportConfig {
 }
 
 /// Result of a single warehouse export run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WarehouseExportResult {
     pub rows_exported: u64,
     pub batches: u32,
@@ -90,6 +95,8 @@ pub enum WarehouseError {
     Schema(String),
     Network(String),
     Serialization(String),
+    Validation(String),
+    Checkpoint(String),
 }
 
 impl fmt::Display for WarehouseError {
@@ -99,6 +106,8 @@ impl fmt::Display for WarehouseError {
             WarehouseError::Schema(m) => write!(f, "warehouse schema error: {m}"),
             WarehouseError::Network(m) => write!(f, "warehouse network error: {m}"),
             WarehouseError::Serialization(m) => write!(f, "warehouse serialization error: {m}"),
+            WarehouseError::Validation(m) => write!(f, "warehouse validation error: {m}"),
+            WarehouseError::Checkpoint(m) => write!(f, "warehouse checkpoint error: {m}"),
         }
     }
 }
