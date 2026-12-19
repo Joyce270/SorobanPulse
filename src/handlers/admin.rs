@@ -2300,3 +2300,301 @@ pub async fn get_feature_flag_status(
         }
     })))
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1763: Retention-aware invalidation for query-plan & result caches
+// ---------------------------------------------------------------------------
+
+/// Admin: trigger retention-aware invalidation on query-result and query-plan
+/// caches after pruning, partition drops, or retention policy updates.
+///
+/// `POST /v1/admin/caches/retention-invalidate`
+#[utoipa::path(
+    post,
+    path = "/v1/admin/caches/retention-invalidate",
+    tag = "admin",
+    responses(
+        (status = 200, description = "Retention-aware cache invalidation summary"),
+        (status = 400, description = "Invalid retention invalidation payload", body = ErrorResponse),
+        (status = 403, description = "Cross-tenant invalidation rejected", body = ErrorResponse),
+    )
+)]
+pub async fn invalidate_caches_for_retention(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    Json(mut event): Json<crate::query_cache::RetentionInvalidationEvent>,
+) -> Result<Json<Value>, AppError> {
+    crate::query_cache::validate_retention_event(&event)
+        .map_err(AppError::Validation)?;
+
+    // Enforce tenant isolation: a tenant-scoped caller may only invalidate its
+    // own cache entries and cannot trigger a global flush or another tenant's flush.
+    if let Some(caller_tenant) = extensions.get::<TenantId>().map(|t| t.0.as_str()) {
+        match event.tenant_id.as_deref().map(str::trim) {
+            Some(requested) if requested != caller_tenant => {
+                return Err(AppError::forbidden(
+                    "cannot invalidate caches for another tenant",
+                ));
+            }
+            _ => {
+                event.tenant_id = Some(caller_tenant.to_string());
+            }
+        }
+    }
+
+    let result_summary = if state.config.query_cache_invalidate_on_retention {
+        state
+            .cache_invalidator
+            .invalidate_for_retention(&state.query_result_cache, &event)
+            .await
+    } else {
+        crate::query_cache::RetentionInvalidationResult {
+            invalidated: false,
+            invalidated_keys: 0,
+            full_flush: false,
+            retention_epoch: state.cache_invalidator.retention_epoch(),
+            tenant_id: event.tenant_id.clone(),
+        }
+    };
+
+    // Only global retention sweeps invalidate shared Postgres query plans.
+    let plan_invalidated = if state.config.query_plan_cache_invalidate_on_retention
+        && event.tenant_id.is_none()
+    {
+        state
+            .query_plan_cache
+            .invalidate_for_retention(
+                event.retention_days,
+                &event.dropped_partitions,
+                event.pruned_rows,
+                event.policy_changed,
+            )
+            .await
+    } else {
+        0
+    };
+
+    Ok(Json(json!({
+        "result_cache": result_summary,
+        "plan_cache_invalidated": plan_invalidated,
+        "plan_cache_retention_epoch": state.query_plan_cache.get_retention_epoch(),
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1765: Safe bulk event backfill controls with preview & cancellation
+// ---------------------------------------------------------------------------
+
+struct AdminBackfillSink {
+    pool: sqlx::PgPool,
+}
+
+#[async_trait::async_trait]
+impl crate::backfill::EventSink for AdminBackfillSink {
+    async fn store_events(
+        &self,
+        events: &[crate::models::SorobanEvent],
+        _schema_version: i32,
+    ) -> Result<u64, String> {
+        let mut inserted = 0u64;
+        for ev in events {
+            let event_data = serde_json::json!({
+                "topic": ev.topic,
+                "value": ev.value,
+                "in_successful_call": ev.in_successful_call,
+            });
+            let res = sqlx::query(
+                "INSERT INTO events (contract_id, event_type, tx_hash, ledger, timestamp, event_data)
+                 VALUES ($1, $2, $3, $4, NOW(), $5)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&ev.contract_id)
+            .bind(&ev.event_type)
+            .bind(&ev.tx_hash)
+            .bind(i64::try_from(ev.ledger).unwrap_or(i64::MAX))
+            .bind(&event_data)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            inserted += res.rows_affected();
+        }
+        Ok(inserted)
+    }
+}
+
+/// Admin: preview a bulk event backfill range before starting a job.
+///
+/// `POST /v1/admin/backfill/preview`
+#[utoipa::path(
+    post,
+    path = "/v1/admin/backfill/preview",
+    tag = "admin",
+    request_body = crate::backfill::BackfillPreviewRequest,
+    responses(
+        (status = 200, description = "Dry-run preview of bulk backfill scope and safety checks", body = crate::backfill::BackfillPreview),
+        (status = 400, description = "Invalid ledger range or worker parameters", body = ErrorResponse),
+    )
+)]
+pub async fn preview_bulk_backfill(
+    State(state): State<AppState>,
+    Json(req): Json<crate::backfill::BackfillPreviewRequest>,
+) -> Result<Json<crate::backfill::BackfillPreview>, AppError> {
+    let preview = crate::backfill::build_preview_with_checkpoints(
+        &state.read_pool,
+        &req,
+        state.backfill_manager.max_ledgers_per_job(),
+    )
+    .await
+    .map_err(AppError::from)?;
+    Ok(Json(preview))
+}
+
+/// Admin: start a safe, cancellable bulk event backfill job (or return a
+/// dry-run preview when `dry_run: true`).
+///
+/// `POST /v1/admin/backfill/jobs`
+#[utoipa::path(
+    post,
+    path = "/v1/admin/backfill/jobs",
+    tag = "admin",
+    request_body = crate::backfill::BackfillPreviewRequest,
+    responses(
+        (status = 200, description = "Bulk backfill job started or dry-run preview returned"),
+        (status = 400, description = "Invalid parameters or safety limit exceeded", body = ErrorResponse),
+        (status = 429, description = "Maximum concurrent backfill jobs reached", body = ErrorResponse),
+    )
+)]
+pub async fn start_bulk_backfill(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    Json(req): Json<crate::backfill::BackfillPreviewRequest>,
+) -> Result<Json<Value>, AppError> {
+    if req.dry_run {
+        let preview = crate::backfill::build_preview_with_checkpoints(
+            &state.read_pool,
+            &req,
+            state.backfill_manager.max_ledgers_per_job(),
+        )
+        .await
+        .map_err(AppError::from)?;
+        return Ok(Json(json!({
+            "dry_run": true,
+            "preview": preview,
+        })));
+    }
+
+    let mut cfg = crate::backfill::BackfillConfig::from_env(
+        req.start_ledger,
+        req.end_ledger,
+        &state.config.chain_id,
+    )
+    .map_err(AppError::Validation)?;
+    if let Some(chunk_size) = req.chunk_size {
+        cfg.chunk_size = chunk_size;
+    }
+    if let Some(workers) = req.workers {
+        cfg.workers = workers;
+    }
+
+    let tenant_id = extensions.get::<TenantId>().map(|t| t.0.clone());
+    let (record, cancel_rx) = state
+        .backfill_manager
+        .create_job(&req, tenant_id)
+        .map_err(AppError::from)?;
+
+    let job_id = record.job_id.clone();
+    let manager = state.backfill_manager.clone();
+    let pool = state.pool.clone();
+    tokio::spawn(async move {
+        manager.mark_running(&job_id);
+        let sink: Arc<dyn crate::backfill::EventSink> =
+            Arc::new(AdminBackfillSink { pool: pool.clone() });
+        match crate::backfill::run_cancellable(pool, sink, cfg, Some(cancel_rx)).await {
+            Ok((summary, true)) => manager.mark_cancelled(&job_id, summary),
+            Ok((summary, false)) => manager.mark_completed(&job_id, summary),
+            Err(err) => {
+                tracing::error!(job_id = %job_id, error = %err, "bulk backfill job failed");
+                manager.mark_failed(&job_id, "backfill execution failed".to_string());
+            }
+        }
+    });
+
+    Ok(Json(json!({
+        "dry_run": false,
+        "job": record,
+    })))
+}
+
+/// Admin: list managed bulk event backfill jobs (scoped to caller tenant).
+///
+/// `GET /v1/admin/backfill/jobs`
+#[utoipa::path(
+    get,
+    path = "/v1/admin/backfill/jobs",
+    tag = "admin",
+    responses(
+        (status = 200, description = "List of bulk backfill jobs"),
+    )
+)]
+pub async fn list_bulk_backfill_jobs(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<Value>, AppError> {
+    let tenant_id = extensions.get::<TenantId>().map(|t| t.0.as_str());
+    let jobs = state.backfill_manager.list_jobs(tenant_id);
+    Ok(Json(json!({ "jobs": jobs })))
+}
+
+/// Admin: get status of a specific bulk event backfill job (tenant-isolated).
+///
+/// `GET /v1/admin/backfill/jobs/{job_id}`
+#[utoipa::path(
+    get,
+    path = "/v1/admin/backfill/jobs/{job_id}",
+    tag = "admin",
+    params(("job_id" = String, Path, description = "Backfill job ID")),
+    responses(
+        (status = 200, description = "Bulk backfill job details", body = crate::backfill::BackfillJobRecord),
+        (status = 404, description = "Backfill job not found", body = ErrorResponse),
+    )
+)]
+pub async fn get_bulk_backfill_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<crate::backfill::BackfillJobRecord>, AppError> {
+    let tenant_id = extensions.get::<TenantId>().map(|t| t.0.as_str());
+    let job = state
+        .backfill_manager
+        .get_job(&job_id, tenant_id)
+        .map_err(AppError::from)?;
+    Ok(Json(job))
+}
+
+/// Admin: cooperatively cancel a running or pending bulk event backfill job,
+/// preserving the last committed checkpoint (tenant-isolated).
+///
+/// `POST /v1/admin/backfill/jobs/{job_id}/cancel`
+#[utoipa::path(
+    post,
+    path = "/v1/admin/backfill/jobs/{job_id}/cancel",
+    tag = "admin",
+    params(("job_id" = String, Path, description = "Backfill job ID")),
+    responses(
+        (status = 200, description = "Cancellation requested", body = crate::backfill::BackfillJobRecord),
+        (status = 404, description = "Backfill job not found", body = ErrorResponse),
+        (status = 409, description = "Job already in terminal state", body = ErrorResponse),
+    )
+)]
+pub async fn cancel_bulk_backfill_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<crate::backfill::BackfillJobRecord>, AppError> {
+    let tenant_id = extensions.get::<TenantId>().map(|t| t.0.as_str());
+    let job = state
+        .backfill_manager
+        .cancel_job(&job_id, tenant_id)
+        .map_err(AppError::from)?;
+    Ok(Json(job))
+}

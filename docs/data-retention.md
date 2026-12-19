@@ -365,3 +365,12 @@ Possible causes:
 - Pruning job is crashing (check logs).
 - VACUUM is not keeping up with the deletions (see [pool-optimization.md](pool-optimization.md)).
 - Non-events tables (webhooks, subscriptions, delivery_logs) are accumulating data.
+
+
+## Retention-Aware Cache Invalidation (Issue #1763)
+
+When retention pruning deletes old rows, drops monthly partitions, or updates retention policy, cached query results and PostgreSQL query plans can become stale.
+
+- `QUERY_CACHE_INVALIDATE_ON_RETENTION` (default `true`): automatically invalidates query-result cache entries when retention pruning or partition drops occur.
+- `QUERY_PLAN_CACHE_INVALIDATE_ON_RETENTION` (default `true`): automatically invalidates query-plan cache entries (`events` plans on row prunes; full plan cache flush on partition drops or policy changes).
+- Admin endpoint `POST /v1/admin/caches/retention-invalidate` triggers retention-aware invalidation on demand while enforcing tenant isolation (tenant-scoped callers may only invalidate their own cached keys).

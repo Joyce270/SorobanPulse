@@ -9,8 +9,9 @@
 //! indexing without producing duplicates. Progress is checkpointed per range
 //! in `backfill_checkpoints`, so an interrupted run resumes where it stopped.
 
-use chrono::{DateTime, SecondsFormat};
-use serde::Deserialize;
+use chrono::{DateTime, SecondsFormat, Utc};
+use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,8 +20,18 @@ use stellar_xdr::curr::{
     ContractEvent, ContractEventBody, ContractEventType, LedgerCloseMeta, LedgerCloseMetaBatch, Limits, ReadXdr,
     TransactionEventStage, TransactionMeta, TransactionResultResult, WriteXdr,
 };
+use uuid::Uuid;
 
 use crate::models::SorobanEvent;
+
+/// Default maximum ledger span allowed for a single bulk backfill job (Issue #1765).
+pub const DEFAULT_MAX_LEDGERS_PER_JOB: u64 = 1_000_000;
+/// Default maximum concurrent bulk backfill jobs (Issue #1765).
+pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 2;
+/// Maximum allowed chunk size per worker range.
+pub const MAX_CHUNK_SIZE: u32 = 100_000;
+/// Maximum allowed worker concurrency per backfill job.
+pub const MAX_WORKERS: usize = 32;
 
 /// SDF's public pubnet data lake (AWS Open Data), used when no bucket is set
 /// and the indexer runs against mainnet.
@@ -429,7 +440,8 @@ fn advance_page(
     PageOutcome::Advanced { next: new_next, done_through }
 }
 
-/// Process one range, checkpointing after every file.
+/// Process one range, checkpointing after every file, with optional cooperative
+/// cancellation (Issue #1765).
 async fn run_range(
     pool: &PgPool,
     sink: &dyn EventSink,
@@ -438,13 +450,23 @@ async fn run_range(
     schema: &DatastoreSchema,
     (start, end): (u32, u32),
     progress: &Progress,
-) -> Result<(), String> {
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Result<bool, String> {
     let Some(mut next) = load_resume_point(pool, start, end).await.map_err(|e| e.to_string())? else {
-        return Ok(()); // completed by an earlier run
+        return Ok(false); // completed by an earlier run
     };
     let mut last_fingerprint: Option<u64> = None;
     let mut empty_pages = 0u32;
     while next <= u64::from(end) {
+        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+            tracing::info!(
+                range_start = start,
+                range_end = end,
+                next_ledger = next,
+                "backfill range cancelled; preserving last checkpoint"
+            );
+            return Ok(true);
+        }
         let seq = u32::try_from(next).map_err(|e| e.to_string())?;
         let url = format!("{}/{}", cfg.bucket_url, object_key(schema, seq));
         let batch = decode_batch(&fetch_file(client, &url, cfg.retries).await?, &schema.compression)?;
@@ -481,6 +503,9 @@ async fn run_range(
         last_fingerprint = Some(fingerprint);
         empty_pages = 0;
         for meta in batch.ledger_close_metas.iter() {
+            if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+                return Ok(true);
+            }
             let ledger = ledger_seq(meta);
             if u64::from(ledger) < next || ledger > end {
                 continue; // a multi-ledger file can straddle the range
@@ -503,11 +528,11 @@ async fn run_range(
         crate::metrics::record_backfill_ledgers(processed);
         crate::metrics::update_backfill_progress_ledger(highest);
     }
-    Ok(())
+    Ok(false)
 }
 
-/// Totals of a completed backfill run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Totals of a completed (or cancelled) backfill run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackfillSummary {
     pub ledgers: u64,
     pub events_inserted: u64,
@@ -517,6 +542,18 @@ pub struct BackfillSummary {
 /// or failure (so successful ranges keep their checkpoints); the first
 /// error is returned.
 pub async fn run(pool: PgPool, sink: Arc<dyn EventSink>, cfg: BackfillConfig) -> Result<BackfillSummary, String> {
+    let (summary, _cancelled) = run_cancellable(pool, sink, cfg, None).await?;
+    Ok(summary)
+}
+
+/// Run all ranges with bounded parallelism and cooperative cancellation
+/// (Issue #1765). Returns `(summary, was_cancelled)`.
+pub async fn run_cancellable(
+    pool: PgPool,
+    sink: Arc<dyn EventSink>,
+    cfg: BackfillConfig,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(BackfillSummary, bool), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
@@ -533,30 +570,479 @@ pub async fn run(pool: PgPool, sink: Arc<dyn EventSink>, cfg: BackfillConfig) ->
     let sem = Arc::new(tokio::sync::Semaphore::new(cfg.workers));
     let mut handles = Vec::new();
     for range in split_range(cfg.start_ledger, cfg.end_ledger, cfg.chunk_size) {
-        let (pool, sink, client, cfg, schema, sem, progress) =
-            (pool.clone(), sink.clone(), client.clone(), cfg.clone(), schema.clone(), sem.clone(), progress.clone());
+        let (pool, sink, client, cfg, schema, sem, progress, cancel_rx) = (
+            pool.clone(),
+            sink.clone(),
+            client.clone(),
+            cfg.clone(),
+            schema.clone(),
+            sem.clone(),
+            progress.clone(),
+            cancel_rx.clone(),
+        );
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.map_err(|e| e.to_string())?;
-            run_range(&pool, sink.as_ref(), &client, &cfg, &schema, range, &progress)
+            run_range(&pool, sink.as_ref(), &client, &cfg, &schema, range, &progress, cancel_rx.as_ref())
                 .await
                 .map_err(|e| format!("range {}-{}: {e}", range.0, range.1))
         }));
     }
     let mut first_err = None;
+    let mut any_cancelled = false;
     for h in handles {
         let res = h.await.map_err(|e| e.to_string()).and_then(|r| r);
-        if let Err(e) = res {
-            tracing::error!(error = %e, "backfill range failed");
-            first_err.get_or_insert(e);
+        match res {
+            Ok(cancelled) => {
+                any_cancelled |= cancelled;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "backfill range failed");
+                first_err.get_or_insert(e);
+            }
         }
     }
     let summary = BackfillSummary {
         ledgers: progress.ledgers.load(Ordering::Relaxed),
         events_inserted: progress.events.load(Ordering::Relaxed),
     };
+    if any_cancelled {
+        return Ok((summary, true));
+    }
     match first_err {
         Some(e) => Err(e),
-        None => Ok(summary),
+        None => Ok((summary, false)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe bulk event backfill controls: preview, bounds, and cancellation (#1765)
+// ---------------------------------------------------------------------------
+
+/// Input parameters for previewing or starting a bulk event backfill job.
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+pub struct BackfillPreviewRequest {
+    pub start_ledger: u32,
+    pub end_ledger: u32,
+    #[serde(default)]
+    pub chunk_size: Option<u32>,
+    #[serde(default)]
+    pub workers: Option<usize>,
+    #[serde(default)]
+    pub ledgers_per_file: Option<u32>,
+    /// When `true` on the start endpoint, returns the preview without launching
+    /// a backfill job.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Dry-run preview of a bulk event backfill run before execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BackfillPreview {
+    pub start_ledger: u32,
+    pub end_ledger: u32,
+    pub total_ledgers: u64,
+    pub chunk_size: u32,
+    pub total_chunks: usize,
+    pub estimated_files: u64,
+    pub workers: usize,
+    pub already_completed_chunks: usize,
+    pub remaining_ledgers: u64,
+    pub max_ledgers_per_job: u64,
+    pub exceeds_safety_limit: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Lifecycle state of a managed bulk backfill job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillJobStatus {
+    Pending,
+    Running,
+    Cancelling,
+    Cancelled,
+    Completed,
+    Failed,
+}
+
+impl BackfillJobStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            BackfillJobStatus::Cancelled
+                | BackfillJobStatus::Completed
+                | BackfillJobStatus::Failed
+        )
+    }
+}
+
+/// Public snapshot of a managed bulk backfill job.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BackfillJobRecord {
+    pub job_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    pub status: BackfillJobStatus,
+    pub start_ledger: u32,
+    pub end_ledger: u32,
+    pub total_ledgers: u64,
+    pub chunk_size: u32,
+    pub workers: usize,
+    pub ledgers_processed: u64,
+    pub events_inserted: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Errors returned by [`BackfillJobManager`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillControlError {
+    Validation(String),
+    ConcurrencyLimitExceeded(String),
+    NotFound(String),
+    Conflict(String),
+}
+
+impl std::fmt::Display for BackfillControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackfillControlError::Validation(m)
+            | BackfillControlError::ConcurrencyLimitExceeded(m)
+            | BackfillControlError::NotFound(m)
+            | BackfillControlError::Conflict(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl From<BackfillControlError> for crate::error::AppError {
+    fn from(err: BackfillControlError) -> Self {
+        match err {
+            BackfillControlError::Validation(m) => crate::error::AppError::validation(m),
+            BackfillControlError::ConcurrencyLimitExceeded(_) => {
+                crate::error::AppError::rate_limited()
+            }
+            BackfillControlError::NotFound(_) => crate::error::AppError::not_found(),
+            BackfillControlError::Conflict(m) => {
+                crate::error::AppError::DatabaseDomain(crate::error::DatabaseError::UniqueViolation(m))
+            }
+        }
+    }
+}
+
+/// Validate untrusted bulk backfill parameters and return `(chunk_size, workers, total_ledgers)`.
+pub fn validate_backfill_request(
+    req: &BackfillPreviewRequest,
+) -> Result<(u32, usize, u64), BackfillControlError> {
+    if req.end_ledger < req.start_ledger {
+        return Err(BackfillControlError::Validation(
+            "end_ledger must be >= start_ledger".to_string(),
+        ));
+    }
+    let chunk_size = req.chunk_size.unwrap_or(1_000);
+    if chunk_size == 0 || chunk_size > MAX_CHUNK_SIZE {
+        return Err(BackfillControlError::Validation(format!(
+            "chunk_size must be between 1 and {MAX_CHUNK_SIZE}"
+        )));
+    }
+    let workers = req.workers.unwrap_or(4);
+    if workers == 0 || workers > MAX_WORKERS {
+        return Err(BackfillControlError::Validation(format!(
+            "workers must be between 1 and {MAX_WORKERS}"
+        )));
+    }
+    if let Some(lpf) = req.ledgers_per_file {
+        if lpf == 0 {
+            return Err(BackfillControlError::Validation(
+                "ledgers_per_file must be >= 1".to_string(),
+            ));
+        }
+    }
+    let total_ledgers = u64::from(req.end_ledger) - u64::from(req.start_ledger) + 1;
+    Ok((chunk_size, workers, total_ledgers))
+}
+
+/// Build a dry-run preview without querying the database.
+pub fn build_preview(
+    req: &BackfillPreviewRequest,
+    max_ledgers_per_job: u64,
+) -> Result<BackfillPreview, BackfillControlError> {
+    let (chunk_size, workers, total_ledgers) = validate_backfill_request(req)?;
+    let chunks = split_range(req.start_ledger, req.end_ledger, chunk_size);
+    let ledgers_per_file = u64::from(req.ledgers_per_file.unwrap_or(1).max(1));
+    let estimated_files = total_ledgers.div_ceil(ledgers_per_file);
+    let exceeds_safety_limit = total_ledgers > max_ledgers_per_job;
+
+    let mut warnings = Vec::new();
+    if exceeds_safety_limit {
+        warnings.push(format!(
+            "Requested range ({total_ledgers} ledgers) exceeds safety limit ({max_ledgers_per_job} ledgers); split into smaller jobs."
+        ));
+    }
+    if chunks.len() > 10_000 {
+        warnings.push(format!(
+            "High chunk count ({}); consider increasing chunk_size to reduce checkpoint overhead.",
+            chunks.len()
+        ));
+    }
+
+    Ok(BackfillPreview {
+        start_ledger: req.start_ledger,
+        end_ledger: req.end_ledger,
+        total_ledgers,
+        chunk_size,
+        total_chunks: chunks.len(),
+        estimated_files,
+        workers,
+        already_completed_chunks: 0,
+        remaining_ledgers: total_ledgers,
+        max_ledgers_per_job,
+        exceeds_safety_limit,
+        warnings,
+    })
+}
+
+/// Build a dry-run preview enriched with existing checkpoint progress from Postgres.
+pub async fn build_preview_with_checkpoints(
+    pool: &PgPool,
+    req: &BackfillPreviewRequest,
+    max_ledgers_per_job: u64,
+) -> Result<BackfillPreview, BackfillControlError> {
+    let mut preview = build_preview(req, max_ledgers_per_job)?;
+    let chunks = split_range(req.start_ledger, req.end_ledger, preview.chunk_size);
+    let mut completed_chunks = 0usize;
+    let mut remaining_ledgers = 0u64;
+
+    for (start, end) in chunks {
+        match load_resume_point(pool, start, end).await {
+            Ok(None) => {
+                completed_chunks += 1;
+            }
+            Ok(Some(next)) => {
+                let end_u64 = u64::from(end);
+                if next <= end_u64 {
+                    remaining_ledgers += end_u64 - next + 1;
+                }
+            }
+            Err(_) => {
+                // If checkpoints table is not yet populated or unreachable, fall back
+                // to counting the full chunk as remaining.
+                remaining_ledgers += u64::from(end) - u64::from(start) + 1;
+            }
+        }
+    }
+
+    preview.already_completed_chunks = completed_chunks;
+    preview.remaining_ledgers = remaining_ledgers;
+    Ok(preview)
+}
+
+struct ManagedBackfillJob {
+    record: BackfillJobRecord,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+/// Thread-safe manager for bulk event backfill jobs with safety bounds,
+/// dry-run preview, tenant isolation, and cooperative cancellation (Issue #1765).
+pub struct BackfillJobManager {
+    jobs: DashMap<String, ManagedBackfillJob>,
+    max_ledgers_per_job: u64,
+    max_concurrent_jobs: usize,
+}
+
+impl BackfillJobManager {
+    pub fn new(max_ledgers_per_job: u64, max_concurrent_jobs: usize) -> Self {
+        Self {
+            jobs: DashMap::new(),
+            max_ledgers_per_job: max_ledgers_per_job.max(1),
+            max_concurrent_jobs: max_concurrent_jobs.max(1),
+        }
+    }
+
+    pub fn max_ledgers_per_job(&self) -> u64 {
+        self.max_ledgers_per_job
+    }
+
+    pub fn preview(&self, req: &BackfillPreviewRequest) -> Result<BackfillPreview, BackfillControlError> {
+        build_preview(req, self.max_ledgers_per_job)
+    }
+
+    /// Count currently active (non-terminal) backfill jobs.
+    pub fn active_job_count(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|entry| !entry.value().record.status.is_terminal())
+            .count()
+    }
+
+    /// Validate and register a new bulk backfill job, returning the initial
+    /// job snapshot and a cancellation receiver to pass to [`run_cancellable`].
+    pub fn create_job(
+        &self,
+        req: &BackfillPreviewRequest,
+        tenant_id: Option<String>,
+    ) -> Result<(BackfillJobRecord, tokio::sync::watch::Receiver<bool>), BackfillControlError> {
+        let (chunk_size, workers, total_ledgers) = validate_backfill_request(req)?;
+        if total_ledgers > self.max_ledgers_per_job {
+            return Err(BackfillControlError::Validation(format!(
+                "requested ledger span ({total_ledgers}) exceeds safety limit ({})",
+                self.max_ledgers_per_job
+            )));
+        }
+        if self.active_job_count() >= self.max_concurrent_jobs {
+            return Err(BackfillControlError::ConcurrencyLimitExceeded(format!(
+                "maximum concurrent backfill jobs ({}) reached",
+                self.max_concurrent_jobs
+            )));
+        }
+
+        let now = Utc::now();
+        let job_id = Uuid::new_v4().to_string();
+        let record = BackfillJobRecord {
+            job_id: job_id.clone(),
+            tenant_id,
+            status: BackfillJobStatus::Pending,
+            start_ledger: req.start_ledger,
+            end_ledger: req.end_ledger,
+            total_ledgers,
+            chunk_size,
+            workers,
+            ledgers_processed: 0,
+            events_inserted: 0,
+            created_at: now,
+            updated_at: now,
+            cancelled_at: None,
+            error: None,
+        };
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.jobs.insert(
+            job_id,
+            ManagedBackfillJob {
+                record: record.clone(),
+                cancel_tx,
+            },
+        );
+        Ok((record, cancel_rx))
+    }
+
+    pub fn mark_running(&self, job_id: &str) {
+        if let Some(mut entry) = self.jobs.get_mut(job_id) {
+            if entry.record.status == BackfillJobStatus::Pending {
+                entry.record.status = BackfillJobStatus::Running;
+                entry.record.updated_at = Utc::now();
+            }
+        }
+    }
+
+    pub fn mark_completed(&self, job_id: &str, summary: BackfillSummary) {
+        if let Some(mut entry) = self.jobs.get_mut(job_id) {
+            entry.record.status = BackfillJobStatus::Completed;
+            entry.record.ledgers_processed = summary.ledgers;
+            entry.record.events_inserted = summary.events_inserted;
+            entry.record.updated_at = Utc::now();
+        }
+    }
+
+    pub fn mark_cancelled(&self, job_id: &str, summary: BackfillSummary) {
+        if let Some(mut entry) = self.jobs.get_mut(job_id) {
+            entry.record.status = BackfillJobStatus::Cancelled;
+            entry.record.ledgers_processed = summary.ledgers;
+            entry.record.events_inserted = summary.events_inserted;
+            let now = Utc::now();
+            entry.record.updated_at = now;
+            entry.record.cancelled_at.get_or_insert(now);
+        }
+    }
+
+    pub fn mark_failed(&self, job_id: &str, error: String) {
+        if let Some(mut entry) = self.jobs.get_mut(job_id) {
+            entry.record.status = BackfillJobStatus::Failed;
+            entry.record.error = Some(error);
+            entry.record.updated_at = Utc::now();
+        }
+    }
+
+    /// Request cooperative cancellation of a backfill job. Enforces tenant
+    /// isolation so a tenant can only cancel its own job.
+    pub fn cancel_job(
+        &self,
+        job_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<BackfillJobRecord, BackfillControlError> {
+        let mut entry = self
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| BackfillControlError::NotFound("backfill job not found".to_string()))?;
+
+        if let Some(req_tenant) = tenant_id {
+            if entry.record.tenant_id.as_deref() != Some(req_tenant) {
+                return Err(BackfillControlError::NotFound(
+                    "backfill job not found".to_string(),
+                ));
+            }
+        }
+
+        if entry.record.status.is_terminal() {
+            return Err(BackfillControlError::Conflict(format!(
+                "backfill job is already in terminal state {:?}",
+                entry.record.status
+            )));
+        }
+
+        let _ = entry.cancel_tx.send(true);
+        let now = Utc::now();
+        entry.record.status = if entry.record.status == BackfillJobStatus::Pending {
+            BackfillJobStatus::Cancelled
+        } else {
+            BackfillJobStatus::Cancelling
+        };
+        entry.record.cancelled_at = Some(now);
+        entry.record.updated_at = now;
+        Ok(entry.record.clone())
+    }
+
+    /// Fetch a job snapshot, enforcing tenant isolation.
+    pub fn get_job(
+        &self,
+        job_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<BackfillJobRecord, BackfillControlError> {
+        let entry = self
+            .jobs
+            .get(job_id)
+            .ok_or_else(|| BackfillControlError::NotFound("backfill job not found".to_string()))?;
+
+        if let Some(req_tenant) = tenant_id {
+            if entry.record.tenant_id.as_deref() != Some(req_tenant) {
+                return Err(BackfillControlError::NotFound(
+                    "backfill job not found".to_string(),
+                ));
+            }
+        }
+        Ok(entry.record.clone())
+    }
+
+    /// List jobs visible to `tenant_id` (`None` returns all jobs for super-admin).
+    pub fn list_jobs(&self, tenant_id: Option<&str>) -> Vec<BackfillJobRecord> {
+        let mut out: Vec<BackfillJobRecord> = self
+            .jobs
+            .iter()
+            .filter(|entry| match tenant_id {
+                Some(req_tenant) => entry.record.tenant_id.as_deref() == Some(req_tenant),
+                None => true,
+            })
+            .map(|entry| entry.record.clone())
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out
+    }
+}
+
+impl Default for BackfillJobManager {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_LEDGERS_PER_JOB, DEFAULT_MAX_CONCURRENT_JOBS)
     }
 }
 
@@ -669,5 +1155,121 @@ mod tests {
             assert!(ord.tx_index >= 1);
             assert!(crate::scval_format::parse_stored(&e.value).is_some());
         }
+    }
+
+    // Issue #1765: safe bulk backfill preview, bounds, cancellation, tenant isolation.
+
+    #[test]
+    fn preview_computes_bounds_and_flags_safety_limit() {
+        let req = BackfillPreviewRequest {
+            start_ledger: 100,
+            end_ledger: 599,
+            chunk_size: Some(200),
+            workers: Some(4),
+            ledgers_per_file: Some(10),
+            dry_run: true,
+        };
+        let preview = build_preview(&req, 1_000).unwrap();
+        assert_eq!(preview.total_ledgers, 500);
+        assert_eq!(preview.total_chunks, 3);
+        assert_eq!(preview.estimated_files, 50);
+        assert!(!preview.exceeds_safety_limit);
+        assert!(preview.warnings.is_empty());
+
+        let over_limit = build_preview(&req, 100).unwrap();
+        assert!(over_limit.exceeds_safety_limit);
+        assert!(!over_limit.warnings.is_empty());
+    }
+
+    #[test]
+    fn manager_enforces_validation_safety_limits_and_concurrency() {
+        let mgr = BackfillJobManager::new(100, 1);
+
+        let inverted = BackfillPreviewRequest {
+            start_ledger: 200,
+            end_ledger: 100,
+            chunk_size: None,
+            workers: None,
+            ledgers_per_file: None,
+            dry_run: false,
+        };
+        assert!(matches!(
+            mgr.create_job(&inverted, None),
+            Err(BackfillControlError::Validation(_))
+        ));
+
+        let too_large = BackfillPreviewRequest {
+            start_ledger: 1,
+            end_ledger: 500,
+            chunk_size: None,
+            workers: None,
+            ledgers_per_file: None,
+            dry_run: false,
+        };
+        assert!(matches!(
+            mgr.create_job(&too_large, None),
+            Err(BackfillControlError::Validation(_))
+        ));
+
+        let valid = BackfillPreviewRequest {
+            start_ledger: 1,
+            end_ledger: 50,
+            chunk_size: Some(25),
+            workers: Some(2),
+            ledgers_per_file: None,
+            dry_run: false,
+        };
+        let (job, _rx) = mgr.create_job(&valid, Some("tenant-a".into())).unwrap();
+        assert_eq!(job.status, BackfillJobStatus::Pending);
+
+        // Second concurrent job rejected when max_concurrent_jobs == 1.
+        assert!(matches!(
+            mgr.create_job(&valid, Some("tenant-a".into())),
+            Err(BackfillControlError::ConcurrencyLimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn manager_cancellation_signals_watch_and_enforces_tenant_isolation() {
+        let mgr = BackfillJobManager::new(1_000, 4);
+        let req = BackfillPreviewRequest {
+            start_ledger: 10,
+            end_ledger: 20,
+            chunk_size: Some(5),
+            workers: Some(1),
+            ledgers_per_file: None,
+            dry_run: false,
+        };
+        let (job, rx) = mgr.create_job(&req, Some("tenant-a".into())).unwrap();
+        mgr.mark_running(&job.job_id);
+        assert!(!*rx.borrow());
+
+        // Another tenant cannot inspect or cancel tenant-a's job.
+        assert!(matches!(
+            mgr.get_job(&job.job_id, Some("tenant-b")),
+            Err(BackfillControlError::NotFound(_))
+        ));
+        assert!(matches!(
+            mgr.cancel_job(&job.job_id, Some("tenant-b")),
+            Err(BackfillControlError::NotFound(_))
+        ));
+        assert!(mgr.list_jobs(Some("tenant-b")).is_empty());
+        assert_eq!(mgr.list_jobs(Some("tenant-a")).len(), 1);
+
+        // Owner can cancel; watch channel flips to true.
+        let cancelling = mgr.cancel_job(&job.job_id, Some("tenant-a")).unwrap();
+        assert_eq!(cancelling.status, BackfillJobStatus::Cancelling);
+        assert!(cancelling.cancelled_at.is_some());
+        assert!(*rx.borrow());
+
+        // Finalize cancellation; subsequent cancel returns Conflict.
+        mgr.mark_cancelled(&job.job_id, BackfillSummary { ledgers: 5, events_inserted: 12 });
+        let cancelled = mgr.get_job(&job.job_id, Some("tenant-a")).unwrap();
+        assert_eq!(cancelled.status, BackfillJobStatus::Cancelled);
+        assert_eq!(cancelled.ledgers_processed, 5);
+        assert!(matches!(
+            mgr.cancel_job(&job.job_id, Some("tenant-a")),
+            Err(BackfillControlError::Conflict(_))
+        ));
     }
 }

@@ -100,6 +100,70 @@ impl fmt::Display for WarehouseError {
 
 impl std::error::Error for WarehouseError {}
 
+impl WarehouseError {
+    /// Stable, machine-readable error code for warehouse failures (Issue #1764).
+    pub fn stable_code(&self) -> &'static str {
+        match self {
+            WarehouseError::Auth(_) => "WAREHOUSE_AUTH_ERROR",
+            WarehouseError::Schema(_) => "WAREHOUSE_SCHEMA_ERROR",
+            WarehouseError::Network(_) => "WAREHOUSE_NETWORK_ERROR",
+            WarehouseError::Serialization(_) => "WAREHOUSE_SERIALIZATION_ERROR",
+        }
+    }
+
+    /// Structured retry guidance for warehouse failures (Issue #1764).
+    pub fn retry_guidance(&self) -> crate::error::RetryGuidance {
+        match self {
+            WarehouseError::Network(_) => crate::error::RetryGuidance::retryable_after(
+                5,
+                "exponential_jitter",
+                "Transient warehouse network failure; retry with exponential backoff and jitter.",
+            ),
+            WarehouseError::Auth(_) => crate::error::RetryGuidance::non_retryable(
+                "Warehouse credentials are invalid or expired; update credentials before retrying.",
+            ),
+            WarehouseError::Schema(_) => crate::error::RetryGuidance::non_retryable(
+                "Warehouse schema mismatch; reconcile table schema before retrying.",
+            ),
+            WarehouseError::Serialization(_) => crate::error::RetryGuidance::non_retryable(
+                "Row serialization failed; inspect payload schema before retrying.",
+            ),
+        }
+    }
+}
+
+impl From<WarehouseError> for crate::error::AppError {
+    fn from(err: WarehouseError) -> Self {
+        match err {
+            // Never echo credential/auth details into API responses or client errors.
+            WarehouseError::Auth(_) => {
+                tracing::error!(code = "WAREHOUSE_AUTH_ERROR", "Warehouse authentication failed");
+                crate::error::AppError::internal("warehouse authentication failed")
+            }
+            WarehouseError::Schema(msg) => crate::error::AppError::validation(format!(
+                "warehouse schema error: {msg}"
+            )),
+            WarehouseError::Network(msg) => {
+                tracing::warn!(code = "WAREHOUSE_NETWORK_ERROR", error = %msg, "Warehouse network error");
+                crate::error::AppError::internal("warehouse network error")
+            }
+            WarehouseError::Serialization(msg) => crate::error::AppError::validation(format!(
+                "warehouse serialization error: {msg}"
+            )),
+        }
+    }
+}
+
+/// Returns `true` when an export watermark still falls within the active
+/// retention window (Issue #1763). If a retention cutoff has moved past the
+/// watermark, cached warehouse plans/watermarks should be invalidated.
+pub fn is_watermark_within_retention(
+    watermark_unix_secs: u64,
+    retention_cutoff_unix_secs: Option<u64>,
+) -> bool {
+    !crate::query_cache::is_stale_for_retention(watermark_unix_secs, retention_cutoff_unix_secs)
+}
+
 /// Entry point used by `parquet_export` to fan out a batch of rows to a
 /// configured warehouse destination after (or instead of) writing parquet.
 pub fn export_to_warehouse(
@@ -115,5 +179,36 @@ pub fn export_to_warehouse(
         incremental::export_incremental(exporter, config, &transformed)
     } else {
         exporter.export_rows(config, &transformed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warehouse_error_codes_and_retry_guidance() {
+        let net = WarehouseError::Network("timeout".into());
+        assert_eq!(net.stable_code(), "WAREHOUSE_NETWORK_ERROR");
+        assert!(net.retry_guidance().retryable);
+        assert_eq!(net.retry_guidance().retry_after_seconds, Some(5));
+
+        let auth = WarehouseError::Auth("secret_token=xyz".into());
+        assert_eq!(auth.stable_code(), "WAREHOUSE_AUTH_ERROR");
+        assert!(!auth.retry_guidance().retryable);
+
+        // Converting auth error to AppError must not leak secret material.
+        let app_err: crate::error::AppError = auth.into();
+        let problem = app_err.to_problem_detail(None);
+        let serialized = serde_json::to_string(&problem).unwrap();
+        assert!(!serialized.contains("secret_token"));
+        assert!(!serialized.contains("xyz"));
+    }
+
+    #[test]
+    fn watermark_retention_window_check() {
+        assert!(!is_watermark_within_retention(100, Some(200)));
+        assert!(is_watermark_within_retention(200, Some(200)));
+        assert!(is_watermark_within_retention(50, None));
     }
 }

@@ -205,6 +205,239 @@ pub enum FetchOutcome {
     Unresolved,
 }
 
+/// Explicit representation of a contract's spec availability in event and
+/// contract responses (Issue #1776).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractSpecStatus {
+    /// A matching spec was resolved within the current network and schema-version boundary.
+    Known,
+    /// The contract is a Stellar Asset Contract (SAC) or has no `contractspecv0` WASM section.
+    NoWasmSpec,
+    /// No valid spec is known for this contract; event data should be treated as raw/undecoded.
+    Unknown,
+}
+
+/// Machine-readable reason why a contract spec is represented as [`ContractSpecStatus::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownSpecReason {
+    /// No ABI or on-chain spec has been registered or fetched for this contract.
+    NotFound,
+    /// On-chain auto-fetch is disabled and no manual ABI is registered.
+    AutoFetchDisabled,
+    /// RPC lookup did not resolve a WASM hash or contract code entry.
+    UnresolvedOnChain,
+    /// Untrusted on-chain WASM/XDR or requested spec input failed validation.
+    MalformedSpec,
+    /// The declared or requested schema version has no registered spec.
+    UnknownSchemaVersion,
+    /// Available spec belongs to a different network boundary and cannot be reused.
+    NetworkMismatch,
+}
+
+/// Explicit contract-spec metadata embedded in event responses so consumers
+/// can distinguish known specs, SAC/no-WASM contracts, and unknown specs
+/// without guessing from `null` or omitted fields (Issue #1776).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EventContractSpecMetadata {
+    pub status: ContractSpecStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<UnknownSpecReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wasm_hash: Option<String>,
+}
+
+impl EventContractSpecMetadata {
+    pub fn known(
+        network: Option<String>,
+        schema_version: Option<String>,
+        source: Option<String>,
+        wasm_hash: Option<String>,
+    ) -> Self {
+        Self {
+            status: ContractSpecStatus::Known,
+            reason: None,
+            network,
+            schema_version,
+            source,
+            wasm_hash,
+        }
+    }
+
+    pub fn no_wasm_spec(network: Option<String>) -> Self {
+        Self {
+            status: ContractSpecStatus::NoWasmSpec,
+            reason: None,
+            network,
+            schema_version: None,
+            source: None,
+            wasm_hash: None,
+        }
+    }
+
+    pub fn unknown(
+        reason: UnknownSpecReason,
+        network: Option<String>,
+        schema_version: Option<String>,
+    ) -> Self {
+        Self {
+            status: ContractSpecStatus::Unknown,
+            reason: Some(reason),
+            network,
+            schema_version,
+            source: None,
+            wasm_hash: None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| {
+            json!({
+                "status": "unknown",
+                "reason": "malformed_spec",
+            })
+        })
+    }
+}
+
+/// Parse an untrusted on-chain WASM binary's `contractspecv0` custom section
+/// into typed `ScSpecEntry` items, classifying invalid/corrupt payloads as
+/// [`UnknownSpecReason::MalformedSpec`] and missing sections as
+/// [`UnknownSpecReason::NotFound`].
+pub fn parse_spec_untrusted(raw_wasm: &[u8]) -> Result<Vec<ScSpecEntry>, UnknownSpecReason> {
+    if raw_wasm.len() < 8 || &raw_wasm[..4] != b"\0asm" {
+        return Err(UnknownSpecReason::MalformedSpec);
+    }
+    let Some(section) = custom_section(raw_wasm, "contractspecv0") else {
+        return Err(UnknownSpecReason::NotFound);
+    };
+    parse_spec(&section).map_err(|_| UnknownSpecReason::MalformedSpec)
+}
+
+/// Resolve explicit [`EventContractSpecMetadata`] for an event response while
+/// enforcing network, upgrade-ledger, and schema-version boundaries (Issue #1776).
+///
+/// Untrusted inputs (`contract_id`, `requested_version`, `spec_network`) are
+/// validated and never echoed back on error.
+pub fn resolve_event_spec_metadata(
+    contract_id: &str,
+    network: &str,
+    requested_version: Option<&str>,
+    available_specs: &[VersionedSpec],
+    spec_network: Option<&str>,
+    ledger: Option<i64>,
+    fetch_outcome: Option<FetchOutcome>,
+    source: Option<&str>,
+    wasm_hash: Option<&str>,
+) -> EventContractSpecMetadata {
+    let normalized_network = {
+        let trimmed = network.trim().to_ascii_lowercase();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    };
+
+    let Ok(canonical_id) = canonical_contract_id(contract_id) else {
+        return EventContractSpecMetadata::unknown(
+            UnknownSpecReason::MalformedSpec,
+            normalized_network,
+            None,
+        );
+    };
+
+    if is_sac_address(&canonical_id) || fetch_outcome == Some(FetchOutcome::NoWasmSpec) {
+        return EventContractSpecMetadata::no_wasm_spec(normalized_network);
+    }
+
+    // Preserve network boundary: never reuse a spec registered for a different network.
+    if let (Some(expected_net), Some(actual_net)) = (
+        normalized_network.as_deref(),
+        spec_network.map(|n| n.trim().to_ascii_lowercase()),
+    ) {
+        if !actual_net.is_empty() && actual_net != expected_net {
+            return EventContractSpecMetadata::unknown(
+                UnknownSpecReason::NetworkMismatch,
+                normalized_network,
+                None,
+            );
+        }
+    }
+
+    // Validate requested schema version if supplied.
+    let validated_version = match requested_version {
+        Some(raw) => match validate_schema_version(raw) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return EventContractSpecMetadata::unknown(
+                    UnknownSpecReason::MalformedSpec,
+                    normalized_network,
+                    None,
+                );
+            }
+        },
+        None => None,
+    };
+
+    if available_specs.is_empty() {
+        let reason = match fetch_outcome {
+            Some(FetchOutcome::Unresolved) => UnknownSpecReason::UnresolvedOnChain,
+            _ if !enabled() => UnknownSpecReason::AutoFetchDisabled,
+            _ => UnknownSpecReason::NotFound,
+        };
+        return EventContractSpecMetadata::unknown(reason, normalized_network, validated_version);
+    }
+
+    let matched = if let Some(ref version) = validated_version {
+        match available_specs
+            .iter()
+            .filter(|s| s.version == *version)
+            .max_by_key(|s| s.valid_from_ledger.unwrap_or(i64::MIN))
+        {
+            Some(spec) => Some(spec),
+            None => {
+                return EventContractSpecMetadata::unknown(
+                    UnknownSpecReason::UnknownSchemaVersion,
+                    normalized_network,
+                    Some(version.clone()),
+                );
+            }
+        }
+    } else if let Some(l) = ledger {
+        resolve_spec_at_ledger(available_specs, l)
+    } else {
+        available_specs
+            .iter()
+            .max_by_key(|s| s.valid_from_ledger.unwrap_or(i64::MIN))
+    };
+
+    match matched {
+        Some(spec) => EventContractSpecMetadata::known(
+            normalized_network,
+            Some(spec.version.clone()),
+            source.map(str::to_string),
+            wasm_hash.map(str::to_string),
+        ),
+        None => EventContractSpecMetadata::unknown(
+            UnknownSpecReason::NotFound,
+            normalized_network,
+            validated_version,
+        ),
+    }
+}
+
+/// Attach explicit `contract_spec` metadata to a JSON event object without
+/// altering any existing fields.
+pub fn attach_spec_metadata_to_event(event: &mut Value, metadata: &EventContractSpecMetadata) {
+    if let Some(obj) = event.as_object_mut() {
+        obj.insert("contract_spec".to_string(), metadata.to_json());
+    }
+}
+
 /// Validate a declared schema version supplied by an API consumer.
 /// Accepts `v<digits>` (e.g. `v1`) or a bare positive integer. Rejects
 /// anything else without echoing the raw input.
@@ -1020,5 +1253,140 @@ mod tests {
         // directly here since the DB is not available in unit tests.
         seen.lock().unwrap().remove(id);
         assert!(!seen.lock().unwrap().contains(id));
+    }
+
+    // Issue #1776: explicit unknown contract spec representation in event responses.
+
+    #[test]
+    fn parse_spec_untrusted_classifies_valid_missing_and_malformed_fixtures() {
+        // Valid fixture
+        let mut section = Vec::new();
+        for e in sample_spec() {
+            section.extend(e.to_xdr(Limits::none()).unwrap());
+        }
+        let valid_wasm = wasm_with("contractspecv0", &section);
+        let parsed = parse_spec_untrusted(&valid_wasm).unwrap();
+        assert_eq!(parsed.len(), 2);
+
+        // Missing contractspecv0 section
+        let no_spec_wasm = wasm_with("other_section", &[1, 2, 3]);
+        assert_eq!(parse_spec_untrusted(&no_spec_wasm), Err(UnknownSpecReason::NotFound));
+
+        // Malformed / non-WASM bytes
+        assert_eq!(parse_spec_untrusted(b"not-a-wasm"), Err(UnknownSpecReason::MalformedSpec));
+
+        // Truncated XDR payload inside valid WASM custom section
+        let corrupt_wasm = wasm_with("contractspecv0", &section[..section.len() - 2]);
+        assert_eq!(parse_spec_untrusted(&corrupt_wasm), Err(UnknownSpecReason::MalformedSpec));
+    }
+
+    #[test]
+    fn resolve_event_spec_metadata_handles_known_unknown_sac_and_boundaries() {
+        let valid_id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let native_sac = NATIVE_SAC_IDS[0];
+        let mut specs = vec![VersionedSpec {
+            version: "v1".to_string(),
+            spec: spec_to_abi(&sample_spec()),
+            valid_from_ledger: Some(100),
+            valid_to_ledger: None,
+        }];
+        apply_upgrade_boundary(&mut specs, 200, "v2", spec_to_abi(&sample_spec()));
+
+        // Known spec respects upgrade ledger boundary
+        let v1_meta = resolve_event_spec_metadata(
+            valid_id,
+            "mainnet",
+            None,
+            &specs,
+            Some("mainnet"),
+            Some(150),
+            Some(FetchOutcome::Stored),
+            Some("onchain"),
+            Some("abc123"),
+        );
+        assert_eq!(v1_meta.status, ContractSpecStatus::Known);
+        assert_eq!(v1_meta.schema_version.as_deref(), Some("v1"));
+        assert_eq!(v1_meta.reason, None);
+
+        let v2_meta = resolve_event_spec_metadata(
+            valid_id,
+            "mainnet",
+            None,
+            &specs,
+            Some("mainnet"),
+            Some(250),
+            Some(FetchOutcome::Stored),
+            Some("onchain"),
+            Some("def456"),
+        );
+        assert_eq!(v2_meta.status, ContractSpecStatus::Known);
+        assert_eq!(v2_meta.schema_version.as_deref(), Some("v2"));
+
+        // Network boundary violation -> explicit Unknown(NetworkMismatch)
+        let mismatch = resolve_event_spec_metadata(
+            valid_id,
+            "testnet",
+            None,
+            &specs,
+            Some("mainnet"),
+            Some(250),
+            Some(FetchOutcome::Stored),
+            Some("onchain"),
+            None,
+        );
+        assert_eq!(mismatch.status, ContractSpecStatus::Unknown);
+        assert_eq!(mismatch.reason, Some(UnknownSpecReason::NetworkMismatch));
+
+        // Unknown schema version -> explicit Unknown(UnknownSchemaVersion)
+        let unknown_ver = resolve_event_spec_metadata(
+            valid_id,
+            "mainnet",
+            Some("v99"),
+            &specs,
+            Some("mainnet"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(unknown_ver.status, ContractSpecStatus::Unknown);
+        assert_eq!(unknown_ver.reason, Some(UnknownSpecReason::UnknownSchemaVersion));
+
+        // Unresolved on-chain spec -> explicit Unknown(UnresolvedOnChain)
+        let unresolved = resolve_event_spec_metadata(
+            valid_id,
+            "mainnet",
+            None,
+            &[],
+            Some("mainnet"),
+            None,
+            Some(FetchOutcome::Unresolved),
+            None,
+            None,
+        );
+        assert_eq!(unresolved.status, ContractSpecStatus::Unknown);
+        assert_eq!(unresolved.reason, Some(UnknownSpecReason::UnresolvedOnChain));
+
+        // SAC -> explicit NoWasmSpec
+        let sac = resolve_event_spec_metadata(
+            native_sac,
+            "mainnet",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(sac.status, ContractSpecStatus::NoWasmSpec);
+        assert_eq!(sac.reason, None);
+
+        // Attach to event JSON preserves existing fields
+        let mut event = json!({ "id": "ev-1", "contract_id": valid_id, "ledger": 250 });
+        attach_spec_metadata_to_event(&mut event, &unresolved);
+        assert_eq!(event["id"], "ev-1");
+        assert_eq!(event["contract_spec"]["status"], "unknown");
+        assert_eq!(event["contract_spec"]["reason"], "unresolved_on_chain");
     }
 }

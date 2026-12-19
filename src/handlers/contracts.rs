@@ -984,11 +984,14 @@ pub async fn decode_contract_event_topics(
     };
 
     // Stellar Asset Contracts have no WASM spec; never schedule a fetch.
+    let network = Some(state.config.chain_id.clone());
     if crate::contract_specs::is_stellar_asset_contract(&contract_id) {
+        let spec_meta = crate::contract_specs::EventContractSpecMetadata::no_wasm_spec(network);
         return Ok(Json(json!({
             "contract_id": contract_id,
             "schema_version": Value::Null,
             "spec_status": "no_wasm_spec",
+            "contract_spec": spec_meta,
             "upgrade_boundary": Value::Null,
             "topics": [],
         })));
@@ -1004,7 +1007,27 @@ pub async fn decode_contract_event_topics(
 
     let abi = match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
         Some(abi) => abi,
-        None => return Err(AppError::NotFound),
+        None => {
+            // Issue #1776: represent unknown contract specs explicitly in event responses.
+            let reason = if crate::contract_specs::enabled() {
+                crate::contract_specs::UnknownSpecReason::NotFound
+            } else {
+                crate::contract_specs::UnknownSpecReason::AutoFetchDisabled
+            };
+            let spec_meta = crate::contract_specs::EventContractSpecMetadata::unknown(
+                reason,
+                network,
+                resolved.schema_version.clone(),
+            );
+            return Ok(Json(json!({
+                "contract_id": contract_id,
+                "schema_version": resolved.schema_version,
+                "spec_status": "unknown",
+                "contract_spec": spec_meta,
+                "upgrade_boundary": resolved.upgrade_boundary,
+                "topics": [],
+            })));
+        }
     };
 
     let decoded = crate::contract_specs::decode_indexed_topics_with_version(
@@ -1013,13 +1036,45 @@ pub async fn decode_contract_event_topics(
     )
     .map_err(|e| AppError::Validation(e.to_string()))?;
 
+    let spec_meta = crate::contract_specs::EventContractSpecMetadata::known(
+        network,
+        resolved.schema_version.clone(),
+        None,
+        None,
+    );
+
     Ok(Json(json!({
         "contract_id": contract_id,
         "schema_version": resolved.schema_version,
         "spec_status": resolved.spec_status,
+        "contract_spec": spec_meta,
         "upgrade_boundary": resolved.upgrade_boundary,
         "topics": decoded,
     })))
+}
+
+/// Build an explicit contract-spec metadata envelope for event responses
+/// (Issue #1776), preserving network and schema-version boundaries.
+pub fn build_event_spec_envelope(
+    contract_id: &str,
+    network: &str,
+    requested_version: Option<&str>,
+    available_specs: &[crate::contract_specs::VersionedSpec],
+    spec_network: Option<&str>,
+    ledger: Option<i64>,
+    fetch_outcome: Option<crate::contract_specs::FetchOutcome>,
+) -> crate::contract_specs::EventContractSpecMetadata {
+    crate::contract_specs::resolve_event_spec_metadata(
+        contract_id,
+        network,
+        requested_version,
+        available_specs,
+        spec_network,
+        ledger,
+        fetch_outcome,
+        None,
+        None,
+    )
 }
 
 // ============================================================================
@@ -1123,5 +1178,78 @@ mod tests {
     async fn invalidate_contract_specs_ignores_blank_ids() {
         crate::contract_specs::invalidate_contract_specs("   ").await;
         assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
+
+    // Issue #1776: fixture-backed tests for explicit unknown contract specs in event responses.
+
+    #[test]
+    fn event_spec_envelope_represents_unknown_spec_explicitly() {
+        let valid_id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let meta = build_event_spec_envelope(
+            valid_id,
+            "mainnet",
+            None,
+            &[],
+            Some("mainnet"),
+            Some(500),
+            Some(crate::contract_specs::FetchOutcome::Unresolved),
+        );
+        assert_eq!(meta.status, crate::contract_specs::ContractSpecStatus::Unknown);
+        assert_eq!(
+            meta.reason,
+            Some(crate::contract_specs::UnknownSpecReason::UnresolvedOnChain)
+        );
+        assert_eq!(meta.network.as_deref(), Some("mainnet"));
+
+        let mut event_payload = json!({
+            "contract_id": valid_id,
+            "ledger": 500,
+            "event_type": "contract",
+        });
+        crate::contract_specs::attach_spec_metadata_to_event(&mut event_payload, &meta);
+        assert_eq!(event_payload["contract_id"], valid_id);
+        assert_eq!(event_payload["contract_spec"]["status"], "unknown");
+        assert_eq!(event_payload["contract_spec"]["reason"], "unresolved_on_chain");
+    }
+
+    #[test]
+    fn event_spec_envelope_enforces_network_and_version_boundaries() {
+        let valid_id = "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA";
+        let specs = vec![crate::contract_specs::VersionedSpec {
+            version: "v1".to_string(),
+            spec: json!([]),
+            valid_from_ledger: Some(1),
+            valid_to_ledger: None,
+        }];
+
+        // Cross-network spec is rejected explicitly as Unknown(NetworkMismatch)
+        let cross_net = build_event_spec_envelope(
+            valid_id,
+            "testnet",
+            Some("v1"),
+            &specs,
+            Some("mainnet"),
+            Some(10),
+            Some(crate::contract_specs::FetchOutcome::Stored),
+        );
+        assert_eq!(cross_net.status, crate::contract_specs::ContractSpecStatus::Unknown);
+        assert_eq!(
+            cross_net.reason,
+            Some(crate::contract_specs::UnknownSpecReason::NetworkMismatch)
+        );
+
+        // Matching network + version resolves cleanly to Known
+        let matched = build_event_spec_envelope(
+            valid_id,
+            "mainnet",
+            Some("v1"),
+            &specs,
+            Some("mainnet"),
+            Some(10),
+            Some(crate::contract_specs::FetchOutcome::Stored),
+        );
+        assert_eq!(matched.status, crate::contract_specs::ContractSpecStatus::Known);
+        assert_eq!(matched.schema_version.as_deref(), Some("v1"));
+        assert_eq!(matched.reason, None);
     }
 }

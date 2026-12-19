@@ -221,3 +221,12 @@ The event schema is tied to the Soroban protocol version. Breaking changes are a
 `next_cursor`) and `limit`. Amounts are decimal strings. Unknown events are not
 decoded and remain unchanged in `events`. `POST /v1/admin/token-transfers/backfill`
 decodes already-indexed events.
+
+
+## Explicit Unknown Contract Specs in Event Responses (Issue #1776)
+
+Event and contract topic-decoding responses include an explicit `contract_spec` object so API consumers can distinguish resolved specs, Stellar Asset Contracts (no WASM), and unknown specs without guessing from `null` or missing fields:
+
+- `status`: `"known"`, `"no_wasm_spec"`, or `"unknown"`.
+- `reason` (present when `status == "unknown"`): one of `"not_found"`, `"auto_fetch_disabled"`, `"unresolved_on_chain"`, `"malformed_spec"`, `"unknown_schema_version"`, or `"network_mismatch"`.
+- `network` and `schema_version`: explicitly preserve network and spec-version boundaries; cross-network specs are never reused.
