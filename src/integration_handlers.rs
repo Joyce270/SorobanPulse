@@ -7,6 +7,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
+use std::{future::Future, time::Duration};
+use tokio::time::timeout;
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -14,8 +16,81 @@ use crate::{
     discord::DiscordConfig,
     github::GitHubOAuthConfig,
     integration_secrets::{self, SecretError},
+    notification_pipeline::ConnectorStatus,
     slack::SlackOAuthConfig,
 };
+
+const CONNECTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectorProbeError {
+    Timeout,
+    Failed,
+}
+
+impl ConnectorProbeError {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "connector probe timed out",
+            Self::Failed => "connector probe failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConnectorProbeResult {
+    status: ConnectorStatus,
+    error: Option<ConnectorProbeError>,
+}
+
+impl ConnectorProbeResult {
+    fn success() -> Self {
+        Self {
+            status: ConnectorStatus::healthy(),
+            error: None,
+        }
+    }
+
+    fn failure(error: ConnectorProbeError) -> Self {
+        Self {
+            status: ConnectorStatus::unhealthy(),
+            error: Some(error),
+        }
+    }
+
+    fn into_json(self) -> serde_json::Value {
+        let mut value = json!({
+            "delivered": self.status.is_ready(),
+            "health": self.status.health,
+            "readiness": self.status.readiness,
+        });
+        if let Some(error) = self.error {
+            value["error"] = json!(error.as_str());
+        }
+        value
+    }
+}
+
+async fn probe_connector<F, T, E>(probe: F) -> ConnectorProbeResult
+where
+    F: Future<Output = Result<T, E>>,
+{
+    probe_connector_with_timeout(probe, CONNECTOR_PROBE_TIMEOUT).await
+}
+
+async fn probe_connector_with_timeout<F, T, E>(
+    probe: F,
+    probe_timeout: Duration,
+) -> ConnectorProbeResult
+where
+    F: Future<Output = Result<T, E>>,
+{
+    match timeout(probe_timeout, probe).await {
+        Ok(Ok(_)) => ConnectorProbeResult::success(),
+        Ok(Err(_)) => ConnectorProbeResult::failure(ConnectorProbeError::Failed),
+        Err(_) => ConnectorProbeResult::failure(ConnectorProbeError::Timeout),
+    }
+}
 
 /// Validate a user-supplied callback / redirect URL against the
 /// `ALLOWED_CALLBACK_DOMAINS` allowlist (Issue #1271).
@@ -1234,19 +1309,12 @@ pub async fn test_subscription_integrations(
     if let Some(stored) = teams {
         let webhook_url = integration_secrets::open(&stored).map_err(secret_error)?;
         let outcome = match crate::teams::TeamsClient::new(crate::teams::TeamsConfig { webhook_url }) {
-            Ok(client) => client
-                .send_test_message(&subscription_id.to_string())
-                .await
-                .map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+            Ok(client) => {
+                probe_connector(client.send_test_message(&subscription_id.to_string())).await
+            }
+            Err(_) => ConnectorProbeResult::failure(ConnectorProbeError::Failed),
         };
-        results.insert(
-            "teams".to_string(),
-            match outcome {
-                Ok(()) => json!({ "delivered": true }),
-                Err(e) => json!({ "delivered": false, "error": e }),
-            },
-        );
+        results.insert("teams".to_string(), outcome.into_json());
     }
 
     if results.is_empty() {

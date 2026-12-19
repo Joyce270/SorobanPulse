@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use serde::Serialize;
 use uuid::Uuid;
 
 /// Channel type for routing and configuration
@@ -34,6 +35,52 @@ pub enum NotificationChannel {
     EventBridge,
     Sqs,
     Kafka,
+}
+
+/// Health and readiness reported by an optional connector.
+///
+/// Health describes whether the most recent probe reached the provider.
+/// Readiness describes whether the connector can be used by the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorHealth {
+    Healthy,
+    Unhealthy,
+}
+
+/// Readiness state for an optional connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorReadiness {
+    Ready,
+    NotReady,
+}
+
+/// Shared health/readiness status returned by connector probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ConnectorStatus {
+    pub health: ConnectorHealth,
+    pub readiness: ConnectorReadiness,
+}
+
+impl ConnectorStatus {
+    pub const fn healthy() -> Self {
+        Self {
+            health: ConnectorHealth::Healthy,
+            readiness: ConnectorReadiness::Ready,
+        }
+    }
+
+    pub const fn unhealthy() -> Self {
+        Self {
+            health: ConnectorHealth::Unhealthy,
+            readiness: ConnectorReadiness::NotReady,
+        }
+    }
+
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.readiness, ConnectorReadiness::Ready)
+    }
 }
 
 /// Retry policy with unified exponential backoff
@@ -254,6 +301,9 @@ pub struct DeliveryResult {
 
 /// Pipeline trait for channel handlers
 pub trait NotificationChannelHandler: Send + Sync {
+    /// Report the connector's latest health and readiness.
+    async fn health_status(&self) -> ConnectorStatus;
+
     /// Send notification via this channel
     async fn send(
         &self,

@@ -32,6 +32,30 @@ exponential backoff (1s, 2s, 4s, ...), recording
 actions) so it can be registered with the `NotificationDispatcher`; see
 [notification-channel-interface.md](notification-channel-interface.md).
 
+## Integration health probe
+
+`POST /v1/subscriptions/{id}/test` probes the Teams connector configured for
+the subscription. The probe is a single attempt with a 10-second timeout.
+A successful probe returns:
+
+```json
+{
+  "delivered": true,
+  "health": "healthy",
+  "readiness": "ready"
+}
+```
+
+A provider failure or timeout returns `delivered: false`,
+`health: "unhealthy"`, and `readiness: "not_ready"`. The `error` value is one
+of `connector probe failed` or `connector probe timed out`; provider response
+bodies and transport details are intentionally not returned. This keeps
+webhook credentials and signing data out of API responses and logs.
+
+The endpoint returns `404` when no integration is configured for the
+subscription. Provider responses are capped by the shared outbound client,
+and the test probe does not retry.
+
 ## User mentions
 
 Teams doesn't support a plain `<@id>` mention syntax — mentions are
