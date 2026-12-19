@@ -118,6 +118,12 @@ pub struct AppState {
     pub sse_ring_buffer: std::sync::Arc<crate::sse_ring_buffer::SseRingBuffer>,
     /// TTL-bounded query result cache for materialized-view backed queries.
     pub query_result_cache: std::sync::Arc<moka::future::Cache<String, serde_json::Value>>,
+    /// Issue #1763: Retention-aware invalidation manager for query-result cache.
+    pub cache_invalidator: std::sync::Arc<crate::query_cache::CacheInvalidator>,
+    /// Issue #1763: Query plan cache with retention-aware invalidation.
+    pub query_plan_cache: std::sync::Arc<crate::query_plan_cache::QueryPlanCache>,
+    /// Issue #1765: Safe bulk event backfill manager with preview and cancellation.
+    pub backfill_manager: std::sync::Arc<crate::backfill::BackfillJobManager>,
     /// Issue #618: Anonymization rules configuration.
     pub anonymization_config: Option<Arc<crate::anonymization::AnonymizationConfig>>,
     /// Issue #817: Connection pool stats tracker (shared with pool monitor).
@@ -371,6 +377,9 @@ pub fn create_router_with_tx_and_tenant_map(
         abi_cache,
         sse_ring_buffer,
         query_result_cache,
+        cache_invalidator,
+        query_plan_cache,
+        backfill_manager,
         anonymization_config: None,
         pool_stats,
         adaptive_pool,
@@ -420,6 +429,13 @@ pub fn create_router_with_tx_and_tenant_map(
         .route("/admin/token-transfers/backfill", axum::routing::post(crate::token_events::backfill_token_transfers))
         .route("/admin/event-addresses/backfill", axum::routing::post(crate::account_events::backfill_event_addresses))
         .route("/admin/sep41/backfill", axum::routing::post(crate::sep41::backfill_sep41))
+        // Issue #1763: Retention-aware cache invalidation
+        .route("/admin/caches/retention-invalidate", axum::routing::post(handlers::invalidate_caches_for_retention))
+        // Issue #1765: Safe bulk event backfill controls with preview & cancellation
+        .route("/admin/backfill/preview", axum::routing::post(handlers::preview_bulk_backfill))
+        .route("/admin/backfill/jobs", axum::routing::post(handlers::start_bulk_backfill).get(handlers::list_bulk_backfill_jobs))
+        .route("/admin/backfill/jobs/{job_id}", axum::routing::get(handlers::get_bulk_backfill_job))
+        .route("/admin/backfill/jobs/{job_id}/cancel", axum::routing::post(handlers::cancel_bulk_backfill_job))
         .route("/admin/contracts/{contract_id}/abi", axum::routing::post(handlers::register_contract_abi).get(handlers::get_contract_abi))
         .route("/admin/contracts/{contract_id}/upgrades", axum::routing::post(handlers::index_contract_upgrade))
         .route("/admin/contracts/{contract_id}/metadata", axum::routing::post(handlers::upsert_contract_metadata).delete(handlers::delete_contract_metadata))
@@ -1510,6 +1526,12 @@ pub fn create_minimal_router(
         abi_cache,
         sse_ring_buffer: sse_ring_buf,
         query_result_cache,
+        cache_invalidator: std::sync::Arc::new(crate::query_cache::CacheInvalidator::new()),
+        query_plan_cache: std::sync::Arc::new(crate::query_plan_cache::QueryPlanCache::with_defaults()),
+        backfill_manager: std::sync::Arc::new(crate::backfill::BackfillJobManager::new(
+            config.backfill_max_ledgers_per_job,
+            config.backfill_max_concurrent_jobs,
+        )),
         anonymization_config: None,
         pool_stats,
         adaptive_pool,

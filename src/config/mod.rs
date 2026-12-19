@@ -1135,6 +1135,26 @@ pub struct Config {
     /// @description Maximum number of entries in the query result cache.
     pub query_cache_max_capacity: u64,
 
+    /// @env QUERY_CACHE_INVALIDATE_ON_RETENTION
+    /// @default true
+    /// @description Automatically invalidate query-result cache entries when retention pruning or partition drops occur (Issue #1763).
+    pub query_cache_invalidate_on_retention: bool,
+
+    /// @env QUERY_PLAN_CACHE_INVALIDATE_ON_RETENTION
+    /// @default true
+    /// @description Automatically invalidate query-plan cache entries when retention pruning or partition drops occur (Issue #1763).
+    pub query_plan_cache_invalidate_on_retention: bool,
+
+    /// @env BACKFILL_MAX_LEDGERS_PER_JOB
+    /// @default 1000000
+    /// @description Maximum ledger span allowed for a single admin bulk backfill job (Issue #1765).
+    pub backfill_max_ledgers_per_job: u64,
+
+    /// @env BACKFILL_MAX_CONCURRENT_JOBS
+    /// @default 2
+    /// @description Maximum number of concurrent admin bulk backfill jobs (Issue #1765).
+    pub backfill_max_concurrent_jobs: usize,
+
     /// @env ENABLE_PUSH_PRELOAD
     /// @default false
     /// @description When true, responses include HTTP Link preload headers for contract schema/ABI and the /v1/push/* endpoints are enabled.
@@ -1471,6 +1491,10 @@ impl Default for Config {
             sse_ring_buffer_capacity: crate::sse_ring_buffer::DEFAULT_RING_BUFFER_CAPACITY,
             query_cache_ttl_secs: crate::query_cache::DEFAULT_TTL_SECS,
             query_cache_max_capacity: crate::query_cache::DEFAULT_MAX_CAPACITY,
+            query_cache_invalidate_on_retention: true,
+            query_plan_cache_invalidate_on_retention: true,
+            backfill_max_ledgers_per_job: crate::backfill::DEFAULT_MAX_LEDGERS_PER_JOB,
+            backfill_max_concurrent_jobs: crate::backfill::DEFAULT_MAX_CONCURRENT_JOBS,
             enable_push_preload: false,
             audit_log_retention_days: 90,
             audit_log_max_page_size: 500,
@@ -2929,6 +2953,20 @@ impl Config {
             query_cache_max_capacity: env_or_file("QUERY_CACHE_MAX_CAPACITY", &file)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(crate::query_cache::DEFAULT_MAX_CAPACITY),
+            query_cache_invalidate_on_retention: env_or_file("QUERY_CACHE_INVALIDATE_ON_RETENTION", &file)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                .unwrap_or(true),
+            query_plan_cache_invalidate_on_retention: env_or_file("QUERY_PLAN_CACHE_INVALIDATE_ON_RETENTION", &file)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+                .unwrap_or(true),
+            backfill_max_ledgers_per_job: env_or_file("BACKFILL_MAX_LEDGERS_PER_JOB", &file)
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(|v| v.max(1))
+                .unwrap_or(crate::backfill::DEFAULT_MAX_LEDGERS_PER_JOB),
+            backfill_max_concurrent_jobs: env_or_file("BACKFILL_MAX_CONCURRENT_JOBS", &file)
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|v| v.max(1))
+                .unwrap_or(crate::backfill::DEFAULT_MAX_CONCURRENT_JOBS),
             enable_push_preload: env_or_file("ENABLE_PUSH_PRELOAD", &file)
                 .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
                 .unwrap_or(false),

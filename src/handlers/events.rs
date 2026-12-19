@@ -231,6 +231,7 @@ pub async fn get_contract_event_counts(
         "cached_at":   Utc::now().to_rfc3339(),
     });
 
+    state.cache_invalidator.register_pattern(cache_key.clone());
     crate::query_cache::set(&state.query_result_cache, cache_key, result.clone()).await;
 
     Ok(Json(result))

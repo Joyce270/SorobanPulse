@@ -46,3 +46,13 @@ are not yet implemented (requires the `stellar-xdr` dependency).
 Set `RESOURCE_STATS_ENABLED=true` to fetch `getTransaction` (one extra RPC call per new
 event-emitting transaction, 50 per 30s) into `tx_resources`. Daily percentiles are served by
 `GET /v1/contracts/{id}/resources?interval=day` from `mv_contract_resources_daily`.
+
+
+## Safe Bulk Event Backfill Controls (Issue #1765)
+
+Operators can preview, start, inspect, and cooperatively cancel bulk event backfill jobs via the admin API:
+
+- `POST /v1/admin/backfill/preview`: validates the ledger range, worker count, and chunk size, inspects existing `backfill_checkpoints`, and returns estimated files, remaining ledgers, and safety-limit warnings without starting a job.
+- `POST /v1/admin/backfill/jobs`: starts a bounded backfill job (or returns the preview when `dry_run: true`). Enforces `BACKFILL_MAX_LEDGERS_PER_JOB` (default `1000000`) and `BACKFILL_MAX_CONCURRENT_JOBS` (default `2`).
+- `GET /v1/admin/backfill/jobs` and `GET /v1/admin/backfill/jobs/{job_id}`: inspect tenant-scoped backfill jobs.
+- `POST /v1/admin/backfill/jobs/{job_id}/cancel`: cooperatively cancels a running or pending job while preserving the last committed checkpoint.

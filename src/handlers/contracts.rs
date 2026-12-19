@@ -1667,11 +1667,14 @@ pub async fn decode_contract_event_topics(
     };
 
     // Stellar Asset Contracts have no WASM spec; never schedule a fetch.
+    let network = Some(state.config.chain_id.clone());
     if crate::contract_specs::is_stellar_asset_contract(&contract_id) {
+        let spec_meta = crate::contract_specs::EventContractSpecMetadata::no_wasm_spec(network);
         return Ok(Json(json!({
             "contract_id": contract_id,
             "schema_version": Value::Null,
             "spec_status": "no_wasm_spec",
+            "contract_spec": spec_meta,
             "upgrade_boundary": Value::Null,
             "topics": [],
         })));
@@ -1687,7 +1690,27 @@ pub async fn decode_contract_event_topics(
 
     let abi = match crate::abi::fetch_contract_abi(&state.pool, &state.abi_cache, &contract_id).await {
         Some(abi) => abi,
-        None => return Err(AppError::NotFound),
+        None => {
+            // Issue #1776: represent unknown contract specs explicitly in event responses.
+            let reason = if crate::contract_specs::enabled() {
+                crate::contract_specs::UnknownSpecReason::NotFound
+            } else {
+                crate::contract_specs::UnknownSpecReason::AutoFetchDisabled
+            };
+            let spec_meta = crate::contract_specs::EventContractSpecMetadata::unknown(
+                reason,
+                network,
+                resolved.schema_version.clone(),
+            );
+            return Ok(Json(json!({
+                "contract_id": contract_id,
+                "schema_version": resolved.schema_version,
+                "spec_status": "unknown",
+                "contract_spec": spec_meta,
+                "upgrade_boundary": resolved.upgrade_boundary,
+                "topics": [],
+            })));
+        }
     };
 
     let decoded = crate::contract_specs::decode_indexed_topics_with_version(
@@ -1696,13 +1719,45 @@ pub async fn decode_contract_event_topics(
     )
     .map_err(|e| AppError::Validation(e.to_string()))?;
 
+    let spec_meta = crate::contract_specs::EventContractSpecMetadata::known(
+        network,
+        resolved.schema_version.clone(),
+        None,
+        None,
+    );
+
     Ok(Json(json!({
         "contract_id": contract_id,
         "schema_version": resolved.schema_version,
         "spec_status": resolved.spec_status,
+        "contract_spec": spec_meta,
         "upgrade_boundary": resolved.upgrade_boundary,
         "topics": decoded,
     })))
+}
+
+/// Build an explicit contract-spec metadata envelope for event responses
+/// (Issue #1776), preserving network and schema-version boundaries.
+pub fn build_event_spec_envelope(
+    contract_id: &str,
+    network: &str,
+    requested_version: Option<&str>,
+    available_specs: &[crate::contract_specs::VersionedSpec],
+    spec_network: Option<&str>,
+    ledger: Option<i64>,
+    fetch_outcome: Option<crate::contract_specs::FetchOutcome>,
+) -> crate::contract_specs::EventContractSpecMetadata {
+    crate::contract_specs::resolve_event_spec_metadata(
+        contract_id,
+        network,
+        requested_version,
+        available_specs,
+        spec_network,
+        ledger,
+        fetch_outcome,
+        None,
+        None,
+    )
 }
 
 // ============================================================================
