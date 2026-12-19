@@ -366,11 +366,16 @@ Possible causes:
 - VACUUM is not keeping up with the deletions (see [pool-optimization.md](pool-optimization.md)).
 - Non-events tables (webhooks, subscriptions, delivery_logs) are accumulating data.
 
+## Idempotent and Reportable Archive Restore
 
-## Retention-Aware Cache Invalidation (Issue #1763)
+`POST /v1/archive/restore` validates archive keys against path traversal and the configured `ARCHIVE_S3_PREFIX`, enforces idempotency via an optional `idempotency_key` (or deterministic hash of `(tenant_id, key, upsert, dry_run)`), and returns a structured `ArchiveRestoreReport` preserving `restored`, `errors`, and `key` alongside `restore_id`, `idempotent_replay`, `status`, `inserted`, `updated`, `skipped`, `total_lines`, `archive_sha256`, and `duration_ms`.
 
-When retention pruning deletes old rows, drops monthly partitions, or updates retention policy, cached query results and PostgreSQL query plans can become stale.
+### Reporting Endpoints
 
-- `QUERY_CACHE_INVALIDATE_ON_RETENTION` (default `true`): automatically invalidates query-result cache entries when retention pruning or partition drops occur.
-- `QUERY_PLAN_CACHE_INVALIDATE_ON_RETENTION` (default `true`): automatically invalidates query-plan cache entries (`events` plans on row prunes; full plan cache flush on partition drops or policy changes).
-- Admin endpoint `POST /v1/admin/caches/retention-invalidate` triggers retention-aware invalidation on demand while enforcing tenant isolation (tenant-scoped callers may only invalidate their own cached keys).
+- `GET /v1/archive/restores?limit=50&tenant_id=<optional>` — Lists recent archive restore reports (bounded by `ARCHIVE_RESTORE_HISTORY_LIMIT`, default `500`).
+- `GET /v1/archive/restores/{restore_id}?tenant_id=<optional>` — Retrieves a single restore report with tenant isolation.
+
+### Metrics
+
+- `soroban_pulse_archive_restore_runs_total{status="completed|completed_with_errors|dry_run|failed|idempotent_replay"}`
+- `soroban_pulse_archive_restore_events_total{outcome="restored|skipped|error"}`

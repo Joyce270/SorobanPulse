@@ -122,9 +122,69 @@ export function EventFilterBar({ filters, onChange, onSearch }: EventFilterBarPr
             id="filter-topic"
             type="text"
             className="event-filter-input"
-            placeholder="Topic value"
+            placeholder="Any topic value"
             value={localFilters.topic ?? ""}
             onChange={(e) => update("topic", e.target.value || undefined)}
+            onKeyDown={handleKeyDown}
+          />
+        </div>
+
+        <div className="event-filter-group">
+          <label htmlFor="filter-topic-0" className="event-filter-label">
+            Topic 0
+          </label>
+          <input
+            id="filter-topic-0"
+            type="text"
+            className="event-filter-input"
+            placeholder="e.g. transfer"
+            value={localFilters.topic0 ?? ""}
+            onChange={(e) => update("topic0", e.target.value || undefined)}
+            onKeyDown={handleKeyDown}
+          />
+        </div>
+
+        <div className="event-filter-group">
+          <label htmlFor="filter-topic-1" className="event-filter-label">
+            Topic 1
+          </label>
+          <input
+            id="filter-topic-1"
+            type="text"
+            className="event-filter-input"
+            placeholder="e.g. G… or *"
+            value={localFilters.topic1 ?? ""}
+            onChange={(e) => update("topic1", e.target.value || undefined)}
+            onKeyDown={handleKeyDown}
+          />
+        </div>
+
+        <div className="event-filter-group">
+          <label htmlFor="filter-topic-2" className="event-filter-label">
+            Topic 2
+          </label>
+          <input
+            id="filter-topic-2"
+            type="text"
+            className="event-filter-input"
+            placeholder="e.g. C… or *"
+            value={localFilters.topic2 ?? ""}
+            onChange={(e) => update("topic2", e.target.value || undefined)}
+            onKeyDown={handleKeyDown}
+          />
+        </div>
+
+        <div className="event-filter-group">
+          <label htmlFor="filter-topic-3" className="event-filter-label">
+            Topic 3
+          </label>
+          <input
+            id="filter-topic-3"
+            type="text"
+            className="event-filter-input"
+            placeholder="Optional topic 3"
+            value={localFilters.topic3 ?? ""}
+            onChange={(e) => update("topic3", e.target.value || undefined)}
             onKeyDown={handleKeyDown}
           />
         </div>

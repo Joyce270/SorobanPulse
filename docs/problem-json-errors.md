@@ -9,11 +9,16 @@ HTTP errors should use `application/problem+json` with:
 - `instance`
 - `trace_id`
 
-## Stable Error Codes and Retry Guidance (Issue #1764)
 
-Every `application/problem+json` failure response also includes:
+## Consolidated Event Handler Error Codes (#1759)
 
-- `code`: stable, machine-readable error code (e.g. `VALIDATION_ERROR`, `DATABASE_TIMEOUT`, `UPSTREAM_RATE_LIMITED`). Also emitted in the `X-Error-Code` HTTP response header.
-- `retryable`: boolean indicating whether retrying the request is safe and recommended.
-- `retry_after_seconds`: optional suggested wait duration before the next attempt (also emitted as the standard `Retry-After` HTTP header for retryable failures).
-- `retry_guidance`: structured object with `{ retryable, retry_after_seconds, strategy, guidance }` where `strategy` is one of `"none"`, `"fixed"`, or `"exponential_jitter"`.
+Event streaming and replay handlers (`stream_events`, `stream_events_by_contract`,
+`stream_events_multi`, and `replay_events`) map all failures through `AppError`
+using `application/problem+json`:
+
+- `SSE_LIMIT_EXCEEDED` (`503 Service Unavailable`) — global SSE connection limit reached
+- `SSE_IP_LIMIT_EXCEEDED` (`429 Too Many Requests`) — per-IP SSE connection limit reached
+- `CONFLICT` (`409 Conflict`) — optimistic concurrency / version conflict
+- `VALIDATION_ERROR` (`400 Bad Request`) — invalid query/path/body parameters (with optional `validation_errors`)
+- `FORBIDDEN` (`403 Forbidden`) — action restricted to active indexer or privileged role
+- `INTERNAL_ERROR` (`500 Internal Server Error`) — sanitized database/internal errors with `correlation_id`

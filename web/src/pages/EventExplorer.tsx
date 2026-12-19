@@ -27,6 +27,10 @@ function EventExplorer() {
   const eventType = searchParams.get('event_type') || ''
   const fromLedger = searchParams.get('from_ledger') || ''
   const toLedger = searchParams.get('to_ledger') || ''
+  const topic0 = searchParams.get('topic_0') || ''
+  const topic1 = searchParams.get('topic_1') || ''
+  const topic2 = searchParams.get('topic_2') || ''
+  const topic3 = searchParams.get('topic_3') || ''
 
   const setFilter = (key: string, value: string) => {
     const params = new URLSearchParams(searchParams)
@@ -49,6 +53,10 @@ function EventExplorer() {
         if (eventType) params.set('event_type', eventType)
         if (fromLedger) params.set('from_ledger', fromLedger)
         if (toLedger) params.set('to_ledger', toLedger)
+        if (topic0) params.set('topic_0', topic0)
+        if (topic1) params.set('topic_1', topic1)
+        if (topic2) params.set('topic_2', topic2)
+        if (topic3) params.set('topic_3', topic3)
 
         const url = `/v1/events?${params.toString()}`
         const response = await fetch(url)
@@ -67,7 +75,7 @@ function EventExplorer() {
     }
 
     fetchEvents()
-  }, [contractId, eventType, fromLedger, toLedger])
+  }, [contractId, eventType, fromLedger, toLedger, topic0, topic1, topic2, topic3])
 
   const sortedEvents = useMemo(() => {
     const sorted = [...events]
@@ -142,6 +150,34 @@ function EventExplorer() {
           placeholder="To Ledger"
           value={toLedger}
           onChange={(e) => setFilter('to_ledger', e.target.value)}
+        />
+        <input
+          type="text"
+          placeholder="Topic 0 (e.g. transfer)"
+          aria-label="Filter by topic 0"
+          value={topic0}
+          onChange={(e) => setFilter('topic_0', e.target.value)}
+        />
+        <input
+          type="text"
+          placeholder="Topic 1"
+          aria-label="Filter by topic 1"
+          value={topic1}
+          onChange={(e) => setFilter('topic_1', e.target.value)}
+        />
+        <input
+          type="text"
+          placeholder="Topic 2"
+          aria-label="Filter by topic 2"
+          value={topic2}
+          onChange={(e) => setFilter('topic_2', e.target.value)}
+        />
+        <input
+          type="text"
+          placeholder="Topic 3"
+          aria-label="Filter by topic 3"
+          value={topic3}
+          onChange={(e) => setFilter('topic_3', e.target.value)}
         />
       </div>
 
