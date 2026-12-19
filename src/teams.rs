@@ -67,18 +67,16 @@ impl TeamsClient {
         subscription_id: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let payload = Self::test_payload(subscription_id);
-        let response = self
+        let request = self
             .client
-            .post(&self.webhook_url)
-            .json(&payload)
-            .send()
-            .await?;
-        if response.status().is_success() {
+            .request(reqwest::Method::POST, &self.webhook_url)
+            .await?
+            .json(&payload);
+        let (status, _) = self.client.send_capped(request).await?;
+        if status.is_success() {
             Ok(())
         } else {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            Err(format!("Teams API error ({status}): {body}").into())
+            Err(format!("Teams API error ({status})").into())
         }
     }
 
@@ -220,28 +218,19 @@ impl TeamsClient {
             ]
         });
 
-        let response = self
+        let request = self
             .client
-            .post(&self.webhook_url)
-            .json(&payload)
-            .send()
-            .await?;
+            .request(reqwest::Method::POST, &self.webhook_url)
+            .await?
+            .json(&payload);
+        let (status, _) = self.client.send_capped(request).await?;
 
-        if response.status().is_success() {
-            info!(
-                webhook_url = %self.webhook_url,
-                contract_id = %event.contract_id,
-                "Teams notification sent"
-            );
+        if status.is_success() {
+            info!(contract_id = %event.contract_id, "Teams notification sent");
             Ok(())
         } else {
-            let error_body = response.text().await.unwrap_or_default();
-            error!(
-                status = %response.status(),
-                body = %error_body,
-                "Failed to send Teams notification"
-            );
-            Err(format!("Teams API error: {}", error_body).into())
+            error!(status = %status, "Failed to send Teams notification");
+            Err(format!("Teams API error ({status})").into())
         }
     }
 
