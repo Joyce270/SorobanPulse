@@ -2568,6 +2568,52 @@ impl Config {
     }
 }
 
+/// Configuration for contract metadata provenance and change history queries (#1766).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContractMetadataHistoryConfig {
+    /// Maximum number of history rows returned per page (`1..=500`, default `100`).
+    pub max_page_size: i64,
+    /// Retention window in days for metadata change history records (`1..=3650`, default `365`).
+    pub retention_days: u32,
+}
+
+impl Default for ContractMetadataHistoryConfig {
+    fn default() -> Self {
+        Self {
+            max_page_size: 100,
+            retention_days: 365,
+        }
+    }
+}
+
+impl ContractMetadataHistoryConfig {
+    /// Parse bounded metadata history configuration from environment variables
+    /// (falling back to safe defaults on missing or invalid values).
+    pub fn from_env() -> Self {
+        Self::from_raw(
+            env::var("CONTRACT_METADATA_HISTORY_MAX_PAGE_SIZE").ok().as_deref(),
+            env::var("CONTRACT_METADATA_HISTORY_RETENTION_DAYS").ok().as_deref(),
+        )
+    }
+
+    /// Parse bounded metadata history configuration from optional raw strings.
+    pub fn from_raw(max_page_size: Option<&str>, retention_days: Option<&str>) -> Self {
+        let default = Self::default();
+        let max_page_size = max_page_size
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v.clamp(1, 500))
+            .unwrap_or(default.max_page_size);
+        let retention_days = retention_days
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(1, 3650))
+            .unwrap_or(default.retention_days);
+        Self {
+            max_page_size,
+            retention_days,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3204,5 +3250,29 @@ mod tests {
         assert_eq!(clamp("1"), 10);
         assert_eq!(clamp("1000"), 300);
         assert_eq!(clamp("garbage"), 30);
+    }
+
+    // --- Issue #1766: contract metadata history config ---
+
+    #[test]
+    fn contract_metadata_history_config_defaults_and_bounds() {
+        let default = ContractMetadataHistoryConfig::default();
+        assert_eq!(default.max_page_size, 100);
+        assert_eq!(default.retention_days, 365);
+
+        let parsed = ContractMetadataHistoryConfig::from_raw(Some("50"), Some("90"));
+        assert_eq!(parsed.max_page_size, 50);
+        assert_eq!(parsed.retention_days, 90);
+
+        let clamped_low = ContractMetadataHistoryConfig::from_raw(Some("0"), Some("0"));
+        assert_eq!(clamped_low.max_page_size, 1);
+        assert_eq!(clamped_low.retention_days, 1);
+
+        let clamped_high = ContractMetadataHistoryConfig::from_raw(Some("9999"), Some("99999"));
+        assert_eq!(clamped_high.max_page_size, 500);
+        assert_eq!(clamped_high.retention_days, 3650);
+
+        let invalid = ContractMetadataHistoryConfig::from_raw(Some("abc"), Some("-5"));
+        assert_eq!(invalid, default);
     }
 }

@@ -855,6 +855,359 @@ pub async fn get_contract_spec(
     })))
 }
 
+// ============================================================================
+// Issues #1773 & #1778: Soroban event topic decoding conventions & filtering
+// ============================================================================
+
+/// Maximum number of topic segments permitted on a Soroban contract event.
+pub const MAX_EVENT_TOPICS: usize = 4;
+/// Maximum accepted character length for a decoded topic filter value.
+pub const MAX_TOPIC_VALUE_LEN: usize = 256;
+/// Maximum accepted base64 string length for an untrusted XDR topic segment.
+pub const MAX_TOPIC_XDR_B64_LEN: usize = 4096;
+/// Byte limit passed to `stellar_xdr` when decoding untrusted topic XDR.
+const MAX_TOPIC_XDR_BYTES: usize = 2048;
+
+/// Normalized representation of a single Soroban event topic segment (#1778).
+///
+/// Unknown, malformed, oversized, or deeply nested RPC/on-chain topic payloads
+/// never panic or silently vanish: they resolve to `decoded = false`,
+/// `scval_type = "unknown"`, `encoding = "unknown"`, `display = "<unknown>"`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct DecodedEventTopic {
+    /// Zero-based topic slot (`0..4`).
+    pub position: usize,
+    /// Canonical `ScVal` type name (e.g. `"symbol"`, `"address"`, `"i128"`, `"unknown"`).
+    pub scval_type: String,
+    /// Native JSON representation of the decoded value (`null` when unknown).
+    pub value: Value,
+    /// Deterministic string form used for display and topic-filter matching.
+    pub display: String,
+    /// Input encoding detected: `"xdr_base64"`, `"scval_json"`, `"plain_string"`, or `"unknown"`.
+    pub encoding: String,
+    /// `true` when the segment was successfully decoded; `false` for unknown/malformed inputs.
+    pub decoded: bool,
+}
+
+/// Validated positional topic filter for contract event explorer queries (#1773).
+///
+/// Each slot (`topic_0`..`topic_3`) matches the corresponding Soroban event
+/// topic position. `None` acts as a wildcard matching any value at that slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct TopicFilterSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_0: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_1: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_2: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic_3: Option<String>,
+    /// `true` when any wildcard (`*`) was explicitly specified in a `topics` pattern.
+    pub has_wildcard: bool,
+}
+
+impl TopicFilterSpec {
+    /// Returns `true` when no positional topic constraints are set.
+    pub fn is_empty(&self) -> bool {
+        self.topic_0.is_none()
+            && self.topic_1.is_none()
+            && self.topic_2.is_none()
+            && self.topic_3.is_none()
+    }
+
+    /// Return all 4 positional filter slots as an array.
+    pub fn as_slots(&self) -> [Option<&str>; MAX_EVENT_TOPICS] {
+        [
+            self.topic_0.as_deref(),
+            self.topic_1.as_deref(),
+            self.topic_2.as_deref(),
+            self.topic_3.as_deref(),
+        ]
+    }
+}
+
+fn unknown_topic(position: usize) -> DecodedEventTopic {
+    DecodedEventTopic {
+        position,
+        scval_type: "unknown".to_string(),
+        value: Value::Null,
+        display: "<unknown>".to_string(),
+        encoding: "unknown".to_string(),
+        decoded: false,
+    }
+}
+
+/// Convert a decoded `ScVal` into `(scval_type, native_value, display_string)`
+/// following SorobanPulse's canonical topic decoding conventions (#1778).
+fn scval_topic_parts(scval: &ScVal) -> (String, Value, String) {
+    use base64::Engine;
+    match scval {
+        ScVal::Bool(v) => ("bool".to_string(), json!(*v), v.to_string()),
+        ScVal::Void => ("void".to_string(), Value::Null, "void".to_string()),
+        ScVal::U32(v) => ("u32".to_string(), json!(*v), v.to_string()),
+        ScVal::I32(v) => ("i32".to_string(), json!(*v), v.to_string()),
+        ScVal::U64(v) => {
+            let s = v.to_string();
+            ("u64".to_string(), json!(s), s)
+        }
+        ScVal::I64(v) => {
+            let s = v.to_string();
+            ("i64".to_string(), json!(s), s)
+        }
+        ScVal::Timepoint(t) => {
+            let s = t.0.to_string();
+            ("timepoint".to_string(), json!(s), s)
+        }
+        ScVal::Duration(d) => {
+            let s = d.0.to_string();
+            ("duration".to_string(), json!(s), s)
+        }
+        ScVal::U128(v) => {
+            let s = (((v.hi as u128) << 64) | (v.lo as u128)).to_string();
+            ("u128".to_string(), json!(s), s)
+        }
+        ScVal::I128(v) => {
+            let s = (((v.hi as i128) << 64) | (v.lo as i128)).to_string();
+            ("i128".to_string(), json!(s), s)
+        }
+        ScVal::Bytes(b) => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(b.as_slice());
+            ("bytes".to_string(), json!(encoded), encoded)
+        }
+        ScVal::String(s) => {
+            let text = s.to_utf8_string_lossy();
+            ("string".to_string(), json!(text), text)
+        }
+        ScVal::Symbol(s) => {
+            let text = s.0.to_string();
+            ("symbol".to_string(), json!(text), text)
+        }
+        ScVal::Address(addr) => {
+            let text = addr.to_string();
+            ("address".to_string(), json!(text), text)
+        }
+        ScVal::Vec(Some(items)) => {
+            let vals: Vec<Value> = items.0.iter().map(|i| scval_topic_parts(i).1).collect();
+            let val = Value::Array(vals);
+            let display = val.to_string();
+            ("vec".to_string(), val, display)
+        }
+        ScVal::Vec(None) => ("vec".to_string(), Value::Array(Vec::new()), "[]".to_string()),
+        other => {
+            let val = serde_json::to_value(other).unwrap_or(Value::Null);
+            let display = val.to_string();
+            (other.discriminant().name().to_lowercase(), val, display)
+        }
+    }
+}
+
+/// Decode a single untrusted Soroban event topic segment at `position` (#1778).
+///
+/// Decoding precedence:
+/// 1. Base64-encoded XDR `ScVal` (bounded by [`MAX_TOPIC_XDR_B64_LEN`] and
+///    [`MAX_TOPIC_XDR_BYTES`]) -> `encoding = "xdr_base64"`.
+/// 2. `stellar-xdr` serde JSON `ScVal` object (bounded by
+///    [`crate::scval_format::MAX_SCVAL_JSON_DEPTH`]) -> `encoding = "scval_json"`.
+/// 3. Plain UTF-8 string (bounded by [`MAX_TOPIC_VALUE_LEN`], no control chars)
+///    -> `encoding = "plain_string"`, `scval_type = "string"`.
+/// 4. Everything else -> explicit unknown fallback (`decoded = false`).
+pub fn decode_event_topic(position: usize, raw: &Value) -> DecodedEventTopic {
+    if crate::scval_format::exceeds_max_depth(raw) {
+        return unknown_topic(position);
+    }
+
+    match raw {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return unknown_topic(position);
+            }
+            if trimmed.len() <= MAX_TOPIC_XDR_B64_LEN {
+                if let Ok(scval) = ScVal::from_xdr_base64(trimmed, Limits::len(MAX_TOPIC_XDR_BYTES)) {
+                    let (scval_type, value, display) = scval_topic_parts(&scval);
+                    return DecodedEventTopic {
+                        position,
+                        scval_type,
+                        value,
+                        display,
+                        encoding: "xdr_base64".to_string(),
+                        decoded: true,
+                    };
+                }
+            }
+            if trimmed.len() <= MAX_TOPIC_VALUE_LEN && !trimmed.chars().any(char::is_control) {
+                return DecodedEventTopic {
+                    position,
+                    scval_type: "string".to_string(),
+                    value: json!(trimmed),
+                    display: trimmed.to_string(),
+                    encoding: "plain_string".to_string(),
+                    decoded: true,
+                };
+            }
+            unknown_topic(position)
+        }
+        Value::Object(_) => {
+            if let Ok(scval) = serde_json::from_value::<ScVal>(raw.clone()) {
+                let (scval_type, value, display) = scval_topic_parts(&scval);
+                return DecodedEventTopic {
+                    position,
+                    scval_type,
+                    value,
+                    display,
+                    encoding: "scval_json".to_string(),
+                    decoded: true,
+                };
+            }
+            unknown_topic(position)
+        }
+        _ => unknown_topic(position),
+    }
+}
+
+/// Decode a full topic array from an untrusted Soroban event (#1778).
+///
+/// Rejects arrays with more than [`MAX_EVENT_TOPICS`] (4) segments.
+pub fn decode_event_topics(raw_topics: &[Value]) -> Result<Vec<DecodedEventTopic>, AppError> {
+    if raw_topics.len() > MAX_EVENT_TOPICS {
+        return Err(AppError::BadRequest(format!(
+            "event topic list exceeds maximum of {MAX_EVENT_TOPICS} segments"
+        )));
+    }
+    Ok(raw_topics
+        .iter()
+        .enumerate()
+        .map(|(pos, raw)| decode_event_topic(pos, raw))
+        .collect())
+}
+
+/// Safely decode topics from a stored `event_data` JSON object.
+/// Never fails or panics: returns an empty vector if no topic array is present
+/// and truncates at [`MAX_EVENT_TOPICS`] if stored data has extra elements.
+pub fn decode_event_topics_from_event_data(event_data: &Value) -> Vec<DecodedEventTopic> {
+    let Some(arr) = event_data
+        .get("topic")
+        .or_else(|| event_data.get("topics"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(MAX_EVENT_TOPICS)
+        .enumerate()
+        .map(|(pos, raw)| decode_event_topic(pos, raw))
+        .collect()
+}
+
+/// Extract the canonical `topic[0]` symbol or string name from an untrusted
+/// topic segment, returning `None` if it is not a symbol/string or is unknown.
+pub fn extract_canonical_topic_symbol(raw_topic_0: &Value) -> Option<String> {
+    let decoded = decode_event_topic(0, raw_topic_0);
+    if decoded.decoded && (decoded.scval_type == "symbol" || decoded.scval_type == "string") {
+        Some(decoded.display)
+    } else {
+        None
+    }
+}
+
+/// Validate a single untrusted topic filter value (#1773).
+///
+/// Returns `Ok(None)` for blank strings or the explicit `*` wildcard, and
+/// `Err(AppError::Validation)` for oversized values or control characters
+/// without echoing the raw untrusted input.
+pub fn validate_topic_filter_value(raw: &str) -> Result<Option<String>, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_TOPIC_VALUE_LEN {
+        return Err(AppError::Validation(format!(
+            "topic filter value exceeds maximum length of {MAX_TOPIC_VALUE_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AppError::Validation(
+            "topic filter value contains invalid control characters".to_string(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Parse and validate positional (`topic_0`..`topic_3`) and comma-separated
+/// (`topics=transfer,*,G...`) contract event topic filters (#1773).
+///
+/// Explicit `topic_0`..`topic_3` parameters take precedence over `topics`.
+/// `*` or empty segments in `topics` represent wildcards.
+pub fn parse_topic_filter(
+    topic_0: Option<&str>,
+    topic_1: Option<&str>,
+    topic_2: Option<&str>,
+    topic_3: Option<&str>,
+    topics_csv: Option<&str>,
+) -> Result<TopicFilterSpec, AppError> {
+    let mut spec = TopicFilterSpec::default();
+
+    if let Some(csv) = topics_csv {
+        let trimmed = csv.trim();
+        if !trimmed.is_empty() {
+            let parts: Vec<&str> = trimmed.split(',').collect();
+            if parts.len() > MAX_EVENT_TOPICS {
+                return Err(AppError::Validation(format!(
+                    "topics filter supports at most {MAX_EVENT_TOPICS} positional segments"
+                )));
+            }
+            for (idx, part) in parts.into_iter().enumerate() {
+                if part.trim() == "*" {
+                    spec.has_wildcard = true;
+                }
+                let validated = validate_topic_filter_value(part)?;
+                match idx {
+                    0 => spec.topic_0 = validated,
+                    1 => spec.topic_1 = validated,
+                    2 => spec.topic_2 = validated,
+                    3 => spec.topic_3 = validated,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    for (idx, raw_opt) in [topic_0, topic_1, topic_2, topic_3].into_iter().enumerate() {
+        if let Some(raw) = raw_opt {
+            if raw.trim() == "*" {
+                spec.has_wildcard = true;
+            }
+            let validated = validate_topic_filter_value(raw)?;
+            match idx {
+                0 => spec.topic_0 = validated,
+                1 => spec.topic_1 = validated,
+                2 => spec.topic_2 = validated,
+                3 => spec.topic_3 = validated,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    Ok(spec)
+}
+
+/// Evaluate whether a decoded event's topic list satisfies `filter` (#1773).
+///
+/// Every non-wildcard slot in `filter` must exist on the event, be decoded
+/// (`decoded == true`), and match the filter's canonical display value.
+pub fn topic_matches_filter(decoded_topics: &[DecodedEventTopic], filter: &TopicFilterSpec) -> bool {
+    for (idx, expected) in filter.as_slots().into_iter().enumerate() {
+        if let Some(expected_val) = expected {
+            match decoded_topics.get(idx) {
+                Some(topic) if topic.decoded && topic.display == expected_val => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,5 +1373,132 @@ mod tests {
         // directly here since the DB is not available in unit tests.
         seen.lock().unwrap().remove(id);
         assert!(!seen.lock().unwrap().contains(id));
+    }
+
+    // ── Issues #1773 & #1778: Soroban event topic decoding & filter fixtures ─
+
+    #[test]
+    fn decodes_xdr_base64_sep41_transfer_topics_fixture() {
+        let sym_transfer = ScVal::Symbol(sym("transfer")).to_xdr_base64(Limits::none()).unwrap();
+        let addr_from = ScVal::Address(
+            ScAddress::from_str("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").unwrap(),
+        )
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let addr_to = ScVal::Address(
+            ScAddress::from_str("CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA").unwrap(),
+        )
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let amount = ScVal::I128(stellar_xdr::curr::Int128Parts { hi: 0, lo: 1_000_000 })
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+
+        let raw = vec![json!(sym_transfer), json!(addr_from), json!(addr_to), json!(amount)];
+        let decoded = decode_event_topics(&raw).unwrap();
+        assert_eq!(decoded.len(), 4);
+
+        assert_eq!(decoded[0].scval_type, "symbol");
+        assert_eq!(decoded[0].display, "transfer");
+        assert_eq!(decoded[0].encoding, "xdr_base64");
+        assert!(decoded[0].decoded);
+
+        assert_eq!(decoded[1].scval_type, "address");
+        assert_eq!(decoded[1].display, "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN");
+
+        assert_eq!(decoded[2].scval_type, "address");
+        assert_eq!(decoded[2].display, "CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA");
+
+        assert_eq!(decoded[3].scval_type, "i128");
+        assert_eq!(decoded[3].display, "1000000");
+        assert_eq!(extract_canonical_topic_symbol(&raw[0]).as_deref(), Some("transfer"));
+    }
+
+    #[test]
+    fn decodes_scval_json_and_plain_string_topics() {
+        let sym_json = serde_json::to_value(ScVal::Symbol(sym("mint"))).unwrap();
+        let u32_json = serde_json::to_value(ScVal::U32(42)).unwrap();
+        let bool_json = serde_json::to_value(ScVal::Bool(true)).unwrap();
+        let plain = json!("burn");
+
+        let decoded = decode_event_topics(&[sym_json, u32_json, bool_json, plain]).unwrap();
+        assert_eq!(decoded[0].scval_type, "symbol");
+        assert_eq!(decoded[0].display, "mint");
+        assert_eq!(decoded[0].encoding, "scval_json");
+
+        assert_eq!(decoded[1].scval_type, "u32");
+        assert_eq!(decoded[1].display, "42");
+
+        assert_eq!(decoded[2].scval_type, "bool");
+        assert_eq!(decoded[2].display, "true");
+
+        assert_eq!(decoded[3].scval_type, "string");
+        assert_eq!(decoded[3].display, "burn");
+        assert_eq!(decoded[3].encoding, "plain_string");
+    }
+
+    #[test]
+    fn handles_untrusted_malformed_deep_and_excess_topics_predictably() {
+        // Unknown JSON object tag
+        let unknown_obj = decode_event_topic(0, &json!({"not_a_real_scval": 123}));
+        assert!(!unknown_obj.decoded);
+        assert_eq!(unknown_obj.scval_type, "unknown");
+        assert_eq!(unknown_obj.display, "<unknown>");
+
+        // Deeply nested JSON beyond MAX_SCVAL_JSON_DEPTH
+        let deep: Value = serde_json::from_str(&format!("{}{}", "[".repeat(80), "]".repeat(80))).unwrap();
+        let deep_decoded = decode_event_topic(1, &deep);
+        assert!(!deep_decoded.decoded);
+        assert_eq!(deep_decoded.encoding, "unknown");
+
+        // Oversized string beyond MAX_TOPIC_XDR_B64_LEN
+        let huge = json!("A".repeat(MAX_TOPIC_XDR_B64_LEN + 10));
+        assert!(!decode_event_topic(2, &huge).decoded);
+
+        // More than 4 topics rejected explicitly
+        let too_many = vec![json!("a"), json!("b"), json!("c"), json!("d"), json!("e")];
+        assert!(decode_event_topics(&too_many).is_err());
+    }
+
+    #[test]
+    fn topic_filter_parsing_wildcards_and_matching() {
+        let filter = parse_topic_filter(
+            None,
+            None,
+            Some("CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA"),
+            None,
+            Some("transfer,*,ignored_override"),
+        )
+        .unwrap();
+
+        assert_eq!(filter.topic_0.as_deref(), Some("transfer"));
+        assert_eq!(filter.topic_1, None);
+        assert_eq!(
+            filter.topic_2.as_deref(),
+            Some("CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA")
+        );
+        assert!(filter.has_wildcard);
+
+        let sym_transfer = ScVal::Symbol(sym("transfer")).to_xdr_base64(Limits::none()).unwrap();
+        let addr_from = ScVal::Address(
+            ScAddress::from_str("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN").unwrap(),
+        )
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let addr_to = ScVal::Address(
+            ScAddress::from_str("CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUWDA").unwrap(),
+        )
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+
+        let decoded = decode_event_topics(&[json!(sym_transfer), json!(addr_from), json!(addr_to)]).unwrap();
+        assert!(topic_matches_filter(&decoded, &filter));
+
+        let mismatch_filter = parse_topic_filter(Some("mint"), None, None, None, None).unwrap();
+        assert!(!topic_matches_filter(&decoded, &mismatch_filter));
+
+        // Reject > 4 segments or control characters
+        assert!(parse_topic_filter(None, None, None, None, Some("a,b,c,d,e")).is_err());
+        assert!(parse_topic_filter(Some("bad\x00topic"), None, None, None, None).is_err());
     }
 }

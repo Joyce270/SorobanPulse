@@ -294,7 +294,18 @@ pub async fn get_contract_abi(
     Ok(Json(json!({ "contract_id": contract_id, "abi": abi, "created_at": created_at, "updated_at": updated_at })))
 }
 
-/// Admin: create or update a contract's label/metadata (#1066).
+/// Extract a sanitized operator/actor identifier from non-secret request headers.
+/// Never inspects `authorization`, `x-api-key`, or cookie headers so credentials
+/// can never leak into metadata provenance, change history, or logs (#1766).
+pub(super) fn extract_sanitized_actor(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-actor")
+        .or_else(|| headers.get("x-operator-id"))
+        .and_then(|v| v.to_str().ok());
+    crate::contract_metadata::sanitize_actor(raw)
+}
+
+/// Admin: create or update a contract's label/metadata (#1066, #1766).
 #[utoipa::path(
     post,
     path = "/v1/admin/contracts/{contract_id}/metadata",
@@ -305,34 +316,58 @@ pub async fn get_contract_abi(
     request_body = crate::contract_metadata::UpsertContractMetadata,
     responses(
         (status = 200, description = "Metadata upserted", body = crate::contract_metadata::ContractMetadata),
-        (status = 400, description = "Invalid contract_id", body = ErrorResponse),
+        (status = 400, description = "Invalid contract_id or metadata provenance", body = ErrorResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse),
     )
 )]
 pub async fn upsert_contract_metadata(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(input): Json<crate::contract_metadata::UpsertContractMetadata>,
 ) -> Result<Json<crate::contract_metadata::ContractMetadata>, AppError> {
-    validate_contract_id(&contract_id)?;
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let ctx = crate::contract_metadata::MetadataWriteContext {
+        tenant_id: extract_tenant_id(&extensions).map(str::to_owned),
+        actor: extract_sanitized_actor(&headers),
+        source: input.source.clone(),
+        reason: input.reason.clone(),
+    };
     // Issue #1713: uniqueness is validated against the full network scope
     // (contract_id + network) so metadata cannot collide across networks.
-    let metadata =
-        crate::contract_metadata::upsert_contract_metadata(&state.pool, &contract_id, input)
-            .await?;
+    let metadata = crate::contract_metadata::upsert_contract_metadata_with_provenance(
+        &state.pool,
+        &contract_id,
+        input,
+        ctx,
+    )
+    .await?;
     // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
     crate::contract_specs::invalidate_contract_specs(&contract_id).await;
     Ok(Json(metadata))
 }
 
-/// Admin: delete a contract's label/metadata (#1066).
+/// Admin: delete a contract's label/metadata (#1066, #1766).
 pub async fn delete_contract_metadata(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Result<Json<Value>, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
-    let deleted =
-        crate::contract_metadata::delete_contract_metadata(&state.pool, &contract_id).await?;
+    let ctx = crate::contract_metadata::MetadataWriteContext {
+        tenant_id: extract_tenant_id(&extensions).map(str::to_owned),
+        actor: extract_sanitized_actor(&headers),
+        source: Some("manual".to_string()),
+        reason: None,
+    };
+    let deleted = crate::contract_metadata::delete_contract_metadata_with_provenance(
+        &state.pool,
+        &contract_id,
+        ctx,
+    )
+    .await?;
     if !deleted {
         return Err(AppError::NotFound);
     }
@@ -367,16 +402,127 @@ pub async fn get_contract_metadata(
     Ok(Json(metadata))
 }
 
+/// Public: read provenance metadata for a contract's registered label (#1766).
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/metadata/provenance",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
+    ),
+    responses(
+        (status = 200, description = "Contract metadata provenance", body = crate::contract_metadata::ContractMetadataProvenance),
+        (status = 400, description = "Invalid contract_id", body = ErrorResponse),
+        (status = 404, description = "No metadata registered for contract", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_metadata_provenance(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<crate::contract_metadata::ContractMetadataProvenance>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let tenant_id = extract_tenant_id(&extensions);
+    let provenance = crate::contract_metadata::get_contract_metadata_provenance(
+        &state.read_pool,
+        &contract_id,
+        tenant_id,
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
+    Ok(Json(provenance))
+}
+
+/// Public: read paginated change history for a contract's metadata (#1766).
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/metadata/history",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
+        ("limit" = Option<i64>, Query, description = "Maximum revisions to return (default 20, capped by CONTRACT_METADATA_HISTORY_MAX_PAGE_SIZE)"),
+        ("offset" = Option<i64>, Query, description = "Zero-based pagination offset (default 0)"),
+        ("action" = Option<String>, Query, description = "Optional action filter: created, updated, deleted, imported"),
+        ("source" = Option<String>, Query, description = "Optional provenance source filter: manual, bulk_import, onchain, verified_registry, api"),
+    ),
+    responses(
+        (status = 200, description = "Contract metadata change history", body = crate::contract_metadata::ContractMetadataHistoryResponse),
+        (status = 400, description = "Invalid contract_id or query parameters", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_metadata_history(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(query): Query<crate::contract_metadata::MetadataHistoryQuery>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<crate::contract_metadata::ContractMetadataHistoryResponse>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let history_cfg = crate::config::ContractMetadataHistoryConfig::from_env();
+    let limit = match query.limit {
+        Some(l) if l < 1 => {
+            return Err(AppError::Validation("limit must be at least 1".to_string()));
+        }
+        Some(l) => l.min(history_cfg.max_page_size),
+        None => 20i64.min(history_cfg.max_page_size),
+    };
+    let offset = match query.offset {
+        Some(o) if o < 0 => {
+            return Err(AppError::Validation("offset must be non-negative".to_string()));
+        }
+        Some(o) => o,
+        None => 0,
+    };
+    let action = match query.action.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(crate::contract_metadata::validate_history_action(raw)?)
+        }
+        _ => None,
+    };
+    let source = match query.source.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(crate::contract_metadata::validate_provenance_source(raw)?)
+        }
+        _ => None,
+    };
+    let tenant_id = extract_tenant_id(&extensions);
+
+    let (history, total) = crate::contract_metadata::get_contract_metadata_history(
+        &state.read_pool,
+        &contract_id,
+        tenant_id,
+        action.as_deref(),
+        source.as_deref(),
+        limit,
+        offset,
+    )
+    .await?;
+
+    let has_more = offset.saturating_add(history.len() as i64) < total;
+    Ok(Json(
+        crate::contract_metadata::ContractMetadataHistoryResponse {
+            contract_id,
+            total,
+            limit,
+            offset,
+            has_more,
+            history,
+        },
+    ))
+}
+
 /// Admin: bulk import contract labels from a JSON array of
-/// `{contract_id, name, description, project_url, source_repo, tags, verified}` (#1066).
+/// `{contract_id, name, description, project_url, source_repo, tags, verified}` (#1066, #1766).
 ///
 /// Each `contract_id` is canonicalized before validation and import so that
 /// case/whitespace variants map to the same registry entry.
 pub async fn bulk_import_contract_metadata(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(entries): Json<Vec<Value>>,
 ) -> Result<Json<Value>, AppError> {
     let mut parsed = Vec::with_capacity(entries.len());
+    let mut contract_ids = Vec::with_capacity(entries.len());
     for entry in entries {
         let raw_contract_id = entry
             .get("contract_id")
@@ -386,11 +532,20 @@ pub async fn bulk_import_contract_metadata(
         let input: crate::contract_metadata::UpsertContractMetadata =
             serde_json::from_value(entry)
                 .map_err(|e| AppError::Validation(format!("invalid metadata entry: {e}")))?;
+        contract_ids.push(contract_id.clone());
         parsed.push((contract_id, input));
     }
-    let count = crate::contract_metadata::bulk_import(&state.pool, parsed).await?;
+    let tenant_id = extract_tenant_id(&extensions).map(str::to_owned);
+    let actor = extract_sanitized_actor(&headers);
+    let count = crate::contract_metadata::bulk_import_with_provenance(
+        &state.pool,
+        parsed,
+        tenant_id,
+        actor,
+    )
+    .await?;
     // Issue #1742: refresh stale contract spec/summary data after dashboard mutations.
-    for (contract_id, _) in &parsed {
+    for contract_id in &contract_ids {
         crate::contract_specs::invalidate_contract_specs(contract_id).await;
     }
     Ok(Json(json!({ "imported": count })))
@@ -1090,6 +1245,265 @@ pub struct ContractExistsParams {
     pub id: String,
 }
 
+// ============================================================================
+// Issues #1773 & #1778: Topic-based contract event explorer endpoint
+// ============================================================================
+
+/// Query parameters for `GET /v1/contracts/{contract_id}/events` (#1773).
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+pub struct ContractEventsQueryParams {
+    /// Filter by exact value of `topic[0]` (or `*` wildcard).
+    pub topic_0: Option<String>,
+    /// Filter by exact value of `topic[1]` (or `*` wildcard).
+    pub topic_1: Option<String>,
+    /// Filter by exact value of `topic[2]` (or `*` wildcard).
+    pub topic_2: Option<String>,
+    /// Filter by exact value of `topic[3]` (or `*` wildcard).
+    pub topic_3: Option<String>,
+    /// Alias for `topic_0` for compatibility with `/v1/events`.
+    pub topic_sym: Option<String>,
+    /// Comma-separated positional topic pattern (up to 4 segments, `*` for wildcard).
+    pub topics: Option<String>,
+    /// Optional event type filter (`contract`, `diagnostic`, `system`).
+    pub event_type: Option<String>,
+    /// Optional inclusive lower ledger bound.
+    pub from_ledger: Option<i64>,
+    /// Optional inclusive upper ledger bound.
+    pub to_ledger: Option<i64>,
+    /// Optional declared contract schema version (validated as `v<N>`).
+    pub schema_version: Option<String>,
+    /// Page number (1-indexed, default 1).
+    pub page: Option<i64>,
+    /// Items per page (`1..=100`, default 20).
+    pub limit: Option<i64>,
+    /// Sort order (`asc` or `desc`, default `desc`).
+    pub sort: Option<crate::models::SortOrder>,
+}
+
+/// Explorer endpoint: list events for a specific contract with positional
+/// topic-based filtering (`topic_0`..`topic_3`, `topic_sym`, `topics`) and
+/// normalized `decoded_topics` output (#1773, #1778).
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/events",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
+        ("topic_0" = Option<String>, Query, description = "Filter by exact value of topic[0] (or '*' wildcard)"),
+        ("topic_1" = Option<String>, Query, description = "Filter by exact value of topic[1] (or '*' wildcard)"),
+        ("topic_2" = Option<String>, Query, description = "Filter by exact value of topic[2] (or '*' wildcard)"),
+        ("topic_3" = Option<String>, Query, description = "Filter by exact value of topic[3] (or '*' wildcard)"),
+        ("topic_sym" = Option<String>, Query, description = "Alias for topic_0"),
+        ("topics" = Option<String>, Query, description = "Comma-separated positional topic pattern (max 4 segments, '*' wildcard)"),
+        ("event_type" = Option<String>, Query, description = "Event type: contract, diagnostic, or system"),
+        ("from_ledger" = Option<i64>, Query, description = "Return events at or after this ledger"),
+        ("to_ledger" = Option<i64>, Query, description = "Return events at or before this ledger"),
+        ("schema_version" = Option<String>, Query, description = "Declared contract schema version (e.g. v1)"),
+        ("page" = Option<i64>, Query, description = "Page number (default 1)"),
+        ("limit" = Option<i64>, Query, description = "Items per page (1-100, default 20)"),
+        ("sort" = Option<String>, Query, description = "Sort order: asc or desc (default desc)"),
+    ),
+    responses(
+        (status = 200, description = "Filtered contract events with decoded topic segments"),
+        (status = 400, description = "Invalid contract_id, topic filter, ledger range, or schema_version", body = ErrorResponse),
+        (status = 401, description = "Unauthorized", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_events(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(params): Query<ContractEventsQueryParams>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<Value>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+
+    if let Some(from) = params.from_ledger {
+        validate_ledger_param("from_ledger", from)?;
+    }
+    if let Some(to) = params.to_ledger {
+        validate_ledger_param("to_ledger", to)?;
+    }
+    if let (Some(from), Some(to)) = (params.from_ledger, params.to_ledger) {
+        if from > to {
+            return Err(AppError::Validation(
+                "from_ledger must be <= to_ledger".to_string(),
+            ));
+        }
+    }
+
+    let event_type = match params.event_type.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "contract" | "diagnostic" | "system" => Some(norm),
+                _ => {
+                    return Err(AppError::Validation(
+                        "invalid event_type: expected contract, diagnostic, or system".to_string(),
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let schema_version = match params.schema_version.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(crate::contract_specs::validate_schema_version(raw)?)
+        }
+        _ => None,
+    };
+
+    let effective_topic_0 = params.topic_0.as_deref().or(params.topic_sym.as_deref());
+    let topic_filter = crate::contract_specs::parse_topic_filter(
+        effective_topic_0,
+        params.topic_1.as_deref(),
+        params.topic_2.as_deref(),
+        params.topic_3.as_deref(),
+        params.topics.as_deref(),
+    )?;
+
+    let page = params.page.unwrap_or(1).max(1);
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let offset = (page - 1).saturating_mul(limit);
+    let dir = params
+        .sort
+        .unwrap_or(crate::models::SortOrder::Desc)
+        .as_sql();
+    let tenant_id = extract_tenant_id(&extensions).map(str::to_owned);
+    let tenant_id_ref = tenant_id.as_deref();
+
+    let mut conditions: Vec<String> = vec!["contract_id = $1".to_string()];
+    let mut bind_idx: i32 = 2;
+
+    if event_type.is_some() {
+        conditions.push(format!("event_type = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if params.from_ledger.is_some() {
+        conditions.push(format!("ledger >= ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if params.to_ledger.is_some() {
+        conditions.push(format!("ledger <= ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if topic_filter.topic_0.is_some() {
+        conditions.push(format!("topic_0_sym = ${bind_idx}"));
+        bind_idx += 1;
+    }
+    if topic_filter.topic_1.is_some() {
+        conditions.push(format!("event_data->'topic'->1 @> ${bind_idx}::jsonb"));
+        bind_idx += 1;
+    }
+    if topic_filter.topic_2.is_some() {
+        conditions.push(format!("event_data->'topic'->2 @> ${bind_idx}::jsonb"));
+        bind_idx += 1;
+    }
+    if topic_filter.topic_3.is_some() {
+        conditions.push(format!("event_data->'topic'->3 @> ${bind_idx}::jsonb"));
+        bind_idx += 1;
+    }
+    maybe_add_tenant_condition(&mut conditions, &mut bind_idx, tenant_id_ref);
+
+    let where_clause = format!("WHERE {}", conditions.join(" AND "));
+    let query_str = format!(
+        "SELECT id, contract_id, event_type, tx_hash, ledger, timestamp, event_data, created_at, 0::bigint AS total_count \
+         FROM events {} ORDER BY ledger {dir} LIMIT ${} OFFSET ${}",
+        where_clause,
+        bind_idx,
+        bind_idx + 1,
+    );
+    let count_str = format!("SELECT COUNT(*) FROM events {}", where_clause);
+
+    let mut q = sqlx::query_as::<_, models::Event>(&query_str).bind(&contract_id);
+    let mut count_q = sqlx::query_scalar::<_, i64>(&count_str).bind(&contract_id);
+
+    if let Some(ref et) = event_type {
+        q = q.bind(et);
+        count_q = count_q.bind(et);
+    }
+    if let Some(fl) = params.from_ledger {
+        q = q.bind(fl);
+        count_q = count_q.bind(fl);
+    }
+    if let Some(tl) = params.to_ledger {
+        q = q.bind(tl);
+        count_q = count_q.bind(tl);
+    }
+    if let Some(ref t0) = topic_filter.topic_0 {
+        q = q.bind(t0);
+        count_q = count_q.bind(t0);
+    }
+    if let Some(ref t1) = topic_filter.topic_1 {
+        let j = json!(t1).to_string();
+        q = q.bind(j.clone());
+        count_q = count_q.bind(j);
+    }
+    if let Some(ref t2) = topic_filter.topic_2 {
+        let j = json!(t2).to_string();
+        q = q.bind(j.clone());
+        count_q = count_q.bind(j);
+    }
+    if let Some(ref t3) = topic_filter.topic_3 {
+        let j = json!(t3).to_string();
+        q = q.bind(j.clone());
+        count_q = count_q.bind(j);
+    }
+    if let Some(tid) = tenant_id_ref {
+        q = q.bind(tid);
+        count_q = count_q.bind(tid);
+    }
+    q = q.bind(limit).bind(offset);
+
+    let rows = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contract_events_filtered",
+        q,
+    )
+    .await?;
+
+    let total: i64 = crate::warehouse::execute_with_timeout(
+        &state.read_pool,
+        "contract_events_filtered_count",
+        count_q,
+    )
+    .await?;
+
+    let events: Vec<Value> = rows
+        .into_iter()
+        .map(|ev| {
+            let decoded_topics =
+                crate::contract_specs::decode_event_topics_from_event_data(&ev.event_data);
+            let mut val = serde_json::to_value(&ev).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "decoded_topics".to_string(),
+                    serde_json::to_value(&decoded_topics).unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+            val
+        })
+        .collect();
+
+    let has_more = offset.saturating_add(events.len() as i64) < total;
+
+    Ok(Json(json!({
+        "contract_id": contract_id,
+        "events": events,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "has_more": has_more,
+        "filters": {
+            "topic_filter": topic_filter,
+            "event_type": event_type,
+            "from_ledger": params.from_ledger,
+            "to_ledger": params.to_ledger,
+            "schema_version": schema_version,
+        }
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,5 +1537,45 @@ mod tests {
     async fn invalidate_contract_specs_ignores_blank_ids() {
         crate::contract_specs::invalidate_contract_specs("   ").await;
         assert!(!crate::contract_specs::is_contract_specs_stale("   "));
+    }
+
+    #[test]
+    fn extract_sanitized_actor_ignores_secret_headers_and_redacts_tokens() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer super-secret-token".parse().unwrap());
+        headers.insert("x-api-key", "sk_live_secret_value".parse().unwrap());
+        assert_eq!(extract_sanitized_actor(&headers), None);
+
+        headers.insert("x-actor", "ops-user@sorobanpulse.io".parse().unwrap());
+        assert_eq!(
+            extract_sanitized_actor(&headers).as_deref(),
+            Some("ops-user@sorobanpulse.io")
+        );
+
+        let mut token_actor_headers = HeaderMap::new();
+        token_actor_headers.insert("x-actor", "Bearer leaked".parse().unwrap());
+        assert_eq!(
+            extract_sanitized_actor(&token_actor_headers).as_deref(),
+            Some("redacted-credential")
+        );
+    }
+
+    #[test]
+    fn contract_events_topic_filter_fixture_validation() {
+        let filter = crate::contract_specs::parse_topic_filter(
+            Some("transfer"),
+            Some("*"),
+            Some("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(filter.topic_0.as_deref(), Some("transfer"));
+        assert!(filter.topic_1.is_none());
+        assert_eq!(
+            filter.topic_2.as_deref(),
+            Some("GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN")
+        );
+        assert!(filter.has_wildcard);
     }
 }

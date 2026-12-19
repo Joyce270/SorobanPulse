@@ -2,6 +2,10 @@
 
 Reference for Soroban contract event patterns and their XDR representations.
 
+See also:
+- [Soroban Event Topic Decoding Conventions](./soroban-event-topic-decoding.md)
+- [Contract Metadata Provenance & Change History](./contract-metadata-provenance.md)
+
 ## Event Structure
 
 Every event emitted by a Soroban contract is captured by SorobanPulse with the following fields:
