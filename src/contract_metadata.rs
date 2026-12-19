@@ -17,6 +17,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::PgPool;
 
 fn default_revision() -> i64 {
@@ -495,6 +496,87 @@ pub async fn upsert_contract_metadata(
     Ok(row.with_revision_metadata(Some(network)))
 }
 
+/// Remove a contract's label (admin only) and record a `"deleted"` history entry (#1766).
+pub async fn delete_contract_metadata_with_provenance(
+    pool: &PgPool,
+    contract_id: &str,
+    ctx: MetadataWriteContext,
+) -> Result<bool, AppError> {
+    let source = match ctx.source.as_deref() {
+        Some(raw) => validate_provenance_source(raw)?,
+        None => "manual".to_string(),
+    };
+    let actor = sanitize_actor(ctx.actor.as_deref());
+    let reason = validate_change_reason(ctx.reason.as_deref())?;
+    let tenant_id = ctx.tenant_id.as_deref();
+
+    let mut tx = pool.begin().await?;
+
+    let existing = sqlx::query(
+        "SELECT contract_id, name, description, project_url, source_repo, tags, verified, version
+         FROM contract_metadata
+         WHERE contract_id = $1
+           AND ($2::text IS NULL OR tenant_id IS NULL OR tenant_id = $2)",
+    )
+    .bind(contract_id)
+    .bind(tenant_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = existing else {
+        return Ok(false);
+    };
+
+    use sqlx::Row;
+    let previous = ContractMetadata {
+        contract_id: row.try_get("contract_id")?,
+        name: row.try_get("name")?,
+        description: row.try_get("description")?,
+        project_url: row.try_get("project_url")?,
+        source_repo: row.try_get("source_repo")?,
+        tags: row.try_get("tags")?,
+        verified: row.try_get("verified")?,
+    };
+    let next_version: i64 = row.try_get::<i64, _>("version").unwrap_or(1) + 1;
+
+    let result = sqlx::query(
+        "DELETE FROM contract_metadata
+         WHERE contract_id = $1
+           AND ($2::text IS NULL OR tenant_id IS NULL OR tenant_id = $2)",
+    )
+    .bind(contract_id)
+    .bind(tenant_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    let changed_fields = diff_metadata_fields(Some(&previous), None);
+    let previous_snapshot = serde_json::to_value(&previous).ok();
+
+    sqlx::query(
+        "INSERT INTO contract_metadata_history
+            (contract_id, tenant_id, version, action, source, actor, reason,
+             previous_snapshot, new_snapshot, changed_fields)
+         VALUES ($1, $2, $3, 'deleted', $4, $5, $6, $7, NULL, $8)",
+    )
+    .bind(contract_id)
+    .bind(tenant_id)
+    .bind(next_version)
+    .bind(&source)
+    .bind(&actor)
+    .bind(&reason)
+    .bind(previous_snapshot)
+    .bind(&changed_fields)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Remove a contract's label (admin only).
 pub async fn delete_contract_metadata(pool: &PgPool, contract_id: &str) -> sqlx::Result<bool> {
     let result = sqlx::query("DELETE FROM contract_metadata WHERE contract_id = $1")
@@ -502,6 +584,27 @@ pub async fn delete_contract_metadata(pool: &PgPool, contract_id: &str) -> sqlx:
         .execute(pool)
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Bulk import labels with provenance tracking, recording `"imported"` history entries.
+pub async fn bulk_import_with_provenance(
+    pool: &PgPool,
+    entries: Vec<(String, UpsertContractMetadata)>,
+    tenant_id: Option<String>,
+    actor: Option<String>,
+) -> Result<usize, AppError> {
+    let mut count = 0;
+    for (contract_id, input) in entries {
+        let ctx = MetadataWriteContext {
+            tenant_id: tenant_id.clone(),
+            actor: actor.clone(),
+            source: Some("bulk_import".to_string()),
+            reason: input.reason.clone(),
+        };
+        upsert_contract_metadata_with_provenance(pool, &contract_id, input, ctx).await?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// Bulk import labels from a parsed JSON/YAML list, e.g. via the `schema_cli`
@@ -516,6 +619,91 @@ pub async fn bulk_import(
         count += 1;
     }
     Ok(count)
+}
+
+/// Fetch provenance details for a contract's metadata, scoped by `tenant_id`
+/// when multi-tenancy is enabled (#1766).
+pub async fn get_contract_metadata_provenance(
+    pool: &PgPool,
+    contract_id: &str,
+    tenant_id: Option<&str>,
+) -> sqlx::Result<Option<ContractMetadataProvenance>> {
+    sqlx::query_as::<_, ContractMetadataProvenance>(
+        "SELECT m.contract_id,
+                m.source,
+                m.updated_by,
+                m.version,
+                m.verified,
+                m.created_at,
+                m.updated_at,
+                COALESCE(h.revision_count, 0)::bigint AS revision_count,
+                h.latest_action,
+                h.latest_changed_at
+         FROM contract_metadata m
+         LEFT JOIN LATERAL (
+             SELECT COUNT(*) AS revision_count,
+                    (ARRAY_AGG(action ORDER BY changed_at DESC, id DESC))[1] AS latest_action,
+                    MAX(changed_at) AS latest_changed_at
+             FROM contract_metadata_history
+             WHERE contract_id = m.contract_id
+               AND ($2::text IS NULL OR tenant_id IS NULL OR tenant_id = $2)
+         ) h ON TRUE
+         WHERE m.contract_id = $1
+           AND ($2::text IS NULL OR m.tenant_id IS NULL OR m.tenant_id = $2)",
+    )
+    .bind(contract_id)
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Fetch paginated metadata change history for a contract, scoped by
+/// `tenant_id` when multi-tenancy is enabled (#1766).
+pub async fn get_contract_metadata_history(
+    pool: &PgPool,
+    contract_id: &str,
+    tenant_id: Option<&str>,
+    action: Option<&str>,
+    source: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<(Vec<ContractMetadataHistoryEntry>, i64)> {
+    let rows = sqlx::query_as::<_, ContractMetadataHistoryEntry>(
+        "SELECT id, contract_id, version, action, source, actor, reason,
+                changed_fields, previous_snapshot, new_snapshot, changed_at
+         FROM contract_metadata_history
+         WHERE contract_id = $1
+           AND ($2::text IS NULL OR tenant_id IS NULL OR tenant_id = $2)
+           AND ($3::text IS NULL OR action = $3)
+           AND ($4::text IS NULL OR source = $4)
+         ORDER BY changed_at DESC, id DESC
+         LIMIT $5 OFFSET $6",
+    )
+    .bind(contract_id)
+    .bind(tenant_id)
+    .bind(action)
+    .bind(source)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM contract_metadata_history
+         WHERE contract_id = $1
+           AND ($2::text IS NULL OR tenant_id IS NULL OR tenant_id = $2)
+           AND ($3::text IS NULL OR action = $3)
+           AND ($4::text IS NULL OR source = $4)",
+    )
+    .bind(contract_id)
+    .bind(tenant_id)
+    .bind(action)
+    .bind(source)
+    .fetch_one(pool)
+    .await?;
+
+    Ok((rows, total))
 }
 
 /// Convenience helper for enriching notification templates / event

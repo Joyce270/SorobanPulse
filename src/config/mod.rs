@@ -3159,6 +3159,52 @@ impl Config {
     }
 }
 
+/// Configuration for contract metadata provenance and change history queries (#1766).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContractMetadataHistoryConfig {
+    /// Maximum number of history rows returned per page (`1..=500`, default `100`).
+    pub max_page_size: i64,
+    /// Retention window in days for metadata change history records (`1..=3650`, default `365`).
+    pub retention_days: u32,
+}
+
+impl Default for ContractMetadataHistoryConfig {
+    fn default() -> Self {
+        Self {
+            max_page_size: 100,
+            retention_days: 365,
+        }
+    }
+}
+
+impl ContractMetadataHistoryConfig {
+    /// Parse bounded metadata history configuration from environment variables
+    /// (falling back to safe defaults on missing or invalid values).
+    pub fn from_env() -> Self {
+        Self::from_raw(
+            env::var("CONTRACT_METADATA_HISTORY_MAX_PAGE_SIZE").ok().as_deref(),
+            env::var("CONTRACT_METADATA_HISTORY_RETENTION_DAYS").ok().as_deref(),
+        )
+    }
+
+    /// Parse bounded metadata history configuration from optional raw strings.
+    pub fn from_raw(max_page_size: Option<&str>, retention_days: Option<&str>) -> Self {
+        let default = Self::default();
+        let max_page_size = max_page_size
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v.clamp(1, 500))
+            .unwrap_or(default.max_page_size);
+        let retention_days = retention_days
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(1, 3650))
+            .unwrap_or(default.retention_days);
+        Self {
+            max_page_size,
+            retention_days,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

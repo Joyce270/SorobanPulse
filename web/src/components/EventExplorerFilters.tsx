@@ -113,11 +113,68 @@ export function EventExplorerFilters({ params, hasActiveFilters, onChange, onRes
             type="text"
             className="explorer-filters__input"
             placeholder="e.g. transfer"
-            value={params.topic_sym}
-            onChange={(e) => onChange("topic_sym", e.target.value)}
+            value={params.topic_0 || params.topic_sym}
+            onChange={(e) => {
+              onChange("topic_0", e.target.value);
+              if (params.topic_sym) onChange("topic_sym", "");
+            }}
             autoComplete="off"
             spellCheck={false}
-            aria-label="Filter by first topic symbol"
+            aria-label="Filter by topic 0 symbol"
+          />
+        </div>
+
+        {/* Topic 1 */}
+        <div className="explorer-filters__field">
+          <label className="explorer-filters__label" htmlFor="ef-topic-1">
+            Topic 1
+          </label>
+          <input
+            id="ef-topic-1"
+            type="text"
+            className="explorer-filters__input"
+            placeholder="e.g. G… or *"
+            value={params.topic_1}
+            onChange={(e) => onChange("topic_1", e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            aria-label="Filter by topic 1 value"
+          />
+        </div>
+
+        {/* Topic 2 */}
+        <div className="explorer-filters__field">
+          <label className="explorer-filters__label" htmlFor="ef-topic-2">
+            Topic 2
+          </label>
+          <input
+            id="ef-topic-2"
+            type="text"
+            className="explorer-filters__input"
+            placeholder="e.g. C… or *"
+            value={params.topic_2}
+            onChange={(e) => onChange("topic_2", e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            aria-label="Filter by topic 2 value"
+          />
+        </div>
+
+        {/* Topic 3 */}
+        <div className="explorer-filters__field">
+          <label className="explorer-filters__label" htmlFor="ef-topic-3">
+            Topic 3
+          </label>
+          <input
+            id="ef-topic-3"
+            type="text"
+            className="explorer-filters__input"
+            placeholder="Optional topic 3"
+            value={params.topic_3}
+            onChange={(e) => onChange("topic_3", e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            aria-label="Filter by topic 3 value"
           />
         </div>
 

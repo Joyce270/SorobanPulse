@@ -406,14 +406,26 @@ pub async fn upsert_contract_metadata(
     Ok((resp_headers, Json(metadata)))
 }
 
-/// Admin: delete a contract's label/metadata (#1066).
+/// Admin: delete a contract's label/metadata (#1066, #1766).
 pub async fn delete_contract_metadata(
     State(state): State<AppState>,
     Path(contract_id): Path<String>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Result<Json<Value>, AppError> {
     let contract_id = canonical_contract_id(&contract_id)?;
-    let deleted =
-        crate::contract_metadata::delete_contract_metadata(&state.pool, &contract_id).await?;
+    let ctx = crate::contract_metadata::MetadataWriteContext {
+        tenant_id: extract_tenant_id(&extensions).map(str::to_owned),
+        actor: extract_sanitized_actor(&headers),
+        source: Some("manual".to_string()),
+        reason: None,
+    };
+    let deleted = crate::contract_metadata::delete_contract_metadata_with_provenance(
+        &state.pool,
+        &contract_id,
+        ctx,
+    )
+    .await?;
     if !deleted {
         return Err(AppError::NotFound);
     }
@@ -550,6 +562,114 @@ pub async fn get_contract_metadata_schema(
         "supported_versions": crate::contract_specs::supported_metadata_schema_versions(),
         "schema": schema,
     })))
+}
+
+/// Public: read provenance metadata for a contract's registered label (#1766).
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/metadata/provenance",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
+    ),
+    responses(
+        (status = 200, description = "Contract metadata provenance", body = crate::contract_metadata::ContractMetadataProvenance),
+        (status = 400, description = "Invalid contract_id", body = ErrorResponse),
+        (status = 404, description = "No metadata registered for contract", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_metadata_provenance(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<crate::contract_metadata::ContractMetadataProvenance>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let tenant_id = extract_tenant_id(&extensions);
+    let provenance = crate::contract_metadata::get_contract_metadata_provenance(
+        &state.read_pool,
+        &contract_id,
+        tenant_id,
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
+    Ok(Json(provenance))
+}
+
+/// Public: read paginated change history for a contract's metadata (#1766).
+#[utoipa::path(
+    get,
+    path = "/v1/contracts/{contract_id}/metadata/history",
+    tag = "contracts",
+    params(
+        ("contract_id" = String, Path, description = "Stellar contract ID (normalized: trimmed and upper-cased before lookup)"),
+        ("limit" = Option<i64>, Query, description = "Maximum revisions to return (default 20, capped by CONTRACT_METADATA_HISTORY_MAX_PAGE_SIZE)"),
+        ("offset" = Option<i64>, Query, description = "Zero-based pagination offset (default 0)"),
+        ("action" = Option<String>, Query, description = "Optional action filter: created, updated, deleted, imported"),
+        ("source" = Option<String>, Query, description = "Optional provenance source filter: manual, bulk_import, onchain, verified_registry, api"),
+    ),
+    responses(
+        (status = 200, description = "Contract metadata change history", body = crate::contract_metadata::ContractMetadataHistoryResponse),
+        (status = 400, description = "Invalid contract_id or query parameters", body = ErrorResponse),
+    )
+)]
+pub async fn get_contract_metadata_history(
+    State(state): State<AppState>,
+    Path(contract_id): Path<String>,
+    Query(query): Query<crate::contract_metadata::MetadataHistoryQuery>,
+    extensions: axum::http::Extensions,
+) -> Result<Json<crate::contract_metadata::ContractMetadataHistoryResponse>, AppError> {
+    let contract_id = canonical_contract_id(&contract_id)?;
+    let history_cfg = crate::config::ContractMetadataHistoryConfig::from_env();
+    let limit = match query.limit {
+        Some(l) if l < 1 => {
+            return Err(AppError::Validation("limit must be at least 1".to_string()));
+        }
+        Some(l) => l.min(history_cfg.max_page_size),
+        None => 20i64.min(history_cfg.max_page_size),
+    };
+    let offset = match query.offset {
+        Some(o) if o < 0 => {
+            return Err(AppError::Validation("offset must be non-negative".to_string()));
+        }
+        Some(o) => o,
+        None => 0,
+    };
+    let action = match query.action.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(crate::contract_metadata::validate_history_action(raw)?)
+        }
+        _ => None,
+    };
+    let source = match query.source.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(crate::contract_metadata::validate_provenance_source(raw)?)
+        }
+        _ => None,
+    };
+    let tenant_id = extract_tenant_id(&extensions);
+
+    let (history, total) = crate::contract_metadata::get_contract_metadata_history(
+        &state.read_pool,
+        &contract_id,
+        tenant_id,
+        action.as_deref(),
+        source.as_deref(),
+        limit,
+        offset,
+    )
+    .await?;
+
+    let has_more = offset.saturating_add(history.len() as i64) < total;
+    Ok(Json(
+        crate::contract_metadata::ContractMetadataHistoryResponse {
+            contract_id,
+            total,
+            limit,
+            offset,
+            has_more,
+            history,
+        },
+    ))
 }
 
 /// Admin: bulk import contract labels from a JSON array of
