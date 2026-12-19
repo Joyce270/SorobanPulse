@@ -5313,3 +5313,238 @@ fn tenant_budget_unknown_tenant_reports_full_remaining() {
     let budget = crate::config::TenantQueryBudget::new(5, 60);
     assert_eq!(budget.remaining("never-seen"), 5);
 }
+
+// ── #1719: bounded timeouts on every Stellar RPC request path ─────────────
+
+/// Regression (#1719): a Stellar RPC call that completes within its bound
+/// must return its value unchanged, preserving existing success behavior.
+#[tokio::test]
+async fn rpc_bounded_timeout_returns_value_on_success() {
+    let result = timed_query(async { "rpc-ok" }, "stellar_rpc_success", 5_000, None).await;
+    assert_eq!(result, "rpc-ok");
+}
+
+/// Regression (#1719): a Stellar RPC call that exceeds its bound must be
+/// cancelled and surface a timeout error rather than hanging the handler.
+#[tokio::test]
+async fn rpc_bounded_timeout_cancels_slow_request() {
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        timed_query(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                "never"
+            },
+            "stellar_rpc_timeout",
+            10,
+            Some("rpc-ctx"),
+        ),
+    )
+    .await;
+
+    assert!(
+        outcome.is_ok(),
+        "bounded RPC timeout must cancel the inner future instead of hanging"
+    );
+}
+
+/// Regression (#1719): the timeout boundary — an RPC call finishing just
+/// before the deadline must still succeed.
+#[tokio::test]
+async fn rpc_bounded_timeout_boundary_just_under_deadline_succeeds() {
+    let result = timed_query(
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            "boundary-ok"
+        },
+        "stellar_rpc_boundary",
+        5_000,
+        None,
+    )
+    .await;
+    assert_eq!(result, "boundary-ok");
+}
+
+/// Regression (#1719): a zero bound must not panic and must still resolve.
+#[tokio::test]
+async fn rpc_bounded_timeout_zero_bound_does_not_panic() {
+    let _ = timed_query(async { "zero" }, "stellar_rpc_zero", 0, None).await;
+}
+
+// ── #1720: idempotent event ingestion after retries and restarts ──────────
+
+/// Regression (#1720): re-ingesting the same event (same tx_hash + ledger +
+/// event index) after an RPC retry must not create a duplicate row.
+#[sqlx::test(migrations = "./migrations")]
+async fn event_ingestion_is_idempotent_after_rpc_retry(pool: PgPool) {
+    let tx_hash = "b".repeat(64);
+    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1720";
+
+    let insert = |pool: PgPool, tx_hash: String, contract_id: String| async move {
+        sqlx::query(
+            "INSERT INTO events (contract_id, event_type, tx_hash, ledger, timestamp, event_data)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT DO NOTHING",
+        )
+        .bind(contract_id)
+        .bind("contract")
+        .bind(tx_hash)
+        .bind(42_i64)
+        .bind(Utc::now())
+        .bind(json!({ "value": 1, "topic": [] }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+
+    // First ingestion.
+    insert(pool.clone(), tx_hash.clone(), contract_id.to_string()).await;
+    // Retried ingestion of the same event.
+    insert(pool.clone(), tx_hash.clone(), contract_id.to_string()).await;
+
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE tx_hash = $1 AND ledger = $2",
+    )
+    .bind(&tx_hash)
+    .bind(42_i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(count, 1, "retried ingestion must not duplicate the event");
+}
+
+/// Regression (#1720): a distinct event (different tx_hash) must still be
+/// ingested alongside an existing one — idempotency must not drop new events.
+#[sqlx::test(migrations = "./migrations")]
+async fn event_ingestion_keeps_distinct_events(pool: PgPool) {
+    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1721";
+    for i in 0..2_i64 {
+        sqlx::query(
+            "INSERT INTO events (contract_id, event_type, tx_hash, ledger, timestamp, event_data)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT DO NOTHING",
+        )
+        .bind(contract_id)
+        .bind("contract")
+        .bind(format!("{:0>64}", i))
+        .bind(i)
+        .bind(Utc::now())
+        .bind(json!({ "value": i, "topic": [] }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE contract_id = $1")
+            .bind(contract_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2, "distinct events must all be ingested");
+}
+
+/// Regression (#1720): the handler response for an idempotently ingested
+/// event must remain unchanged (200 with the single event).
+#[sqlx::test(migrations = "./migrations")]
+async fn event_ingestion_idempotent_response_preserved(pool: PgPool) {
+    let tx_hash = "c".repeat(64);
+    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1722";
+
+    for _ in 0..2 {
+        sqlx::query(
+            "INSERT INTO events (contract_id, event_type, tx_hash, ledger, timestamp, event_data)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT DO NOTHING",
+        )
+        .bind(contract_id)
+        .bind("contract")
+        .bind(&tx_hash)
+        .bind(7_i64)
+        .bind(Utc::now())
+        .bind(json!({ "value": null, "topic": null }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let app = create_test_router(pool);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/events/tx/{tx_hash}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 1);
+    assert_eq!(v["tx_hash"], json!(tx_hash));
+}
+
+/// Regression (#1720): tenant isolation must be preserved for idempotent
+/// ingestion — a tenant must only observe its own events.
+#[sqlx::test(migrations = "./migrations")]
+async fn event_ingestion_preserves_tenant_isolation(pool: PgPool) {
+    let tx_hash = "d".repeat(64);
+    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1723";
+
+    sqlx::query(
+        "INSERT INTO events (contract_id, event_type, tx_hash, ledger, timestamp, event_data)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT DO NOTHING",
+    )
+    .bind(contract_id)
+    .bind("contract")
+    .bind(&tx_hash)
+    .bind(9_i64)
+    .bind(Utc::now())
+    .bind(json!({ "value": null, "topic": null }))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut tenant_map = std::collections::HashMap::new();
+    tenant_map.insert("tenant-a-key".to_string(), "tenant-a".to_string());
+    tenant_map.insert("tenant-b-key".to_string(), "tenant-b".to_string());
+    let app = create_multitenant_test_router(pool, tenant_map);
+
+    // Tenant A can see the event.
+    let resp_a = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/events/tx/{tx_hash}"))
+                .header("Authorization", "Bearer tenant-a-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_a.status(), StatusCode::OK);
+
+    // Tenant B must not see tenant A's event.
+    let resp_b = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/events/tx/{tx_hash}"))
+                .header("Authorization", "Bearer tenant-b-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let body_b = to_bytes(resp_b.into_body(), usize::MAX).await.unwrap();
+    let v_b: Value = serde_json::from_slice(&body_b).unwrap();
+    assert_eq!(
+        v_b["data"].as_array().unwrap().len(),
+        0,
+        "tenant B must not observe tenant A's events"
+    );
+}

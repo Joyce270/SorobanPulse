@@ -66,6 +66,10 @@ fn attach_request_id(response: &mut Response, request_id: Option<&str>) {
 #[derive(Debug, Clone)]
 pub struct TenantExtractor(pub TenantContext);
 
+/// Sanitized request identifier propagated through request extensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestId(pub String);
+
 /// Normalize a raw tenant header value into a safe tenant identifier.
 ///
 /// Untrusted header input is trimmed and rejected when empty or when it
@@ -132,9 +136,18 @@ pub async fn tenant_context_middleware(
 ) -> Result<Response, String> {
     let (parts, body) = request.into_parts();
 
-    let _ctx = resolve_tenant_context(&parts);
+    let ctx = resolve_tenant_context(&parts);
+    let request_id = request_id_from_headers(&parts.headers);
 
-    let request = Request::from_parts(parts, body);
+    let mut request = Request::from_parts(parts, body);
+    // Propagate the resolved tenant context and sanitized request ID to
+    // downstream handlers so event ingestion can scope idempotency keys to the
+    // tenant and correlate retries across process restarts.
+    request.extensions_mut().insert(ctx);
+    if let Some(id) = request_id.clone() {
+        request.extensions_mut().insert(RequestId(id));
+    }
+
     let mut response = next.run(request).await;
 
     // Propagate the request ID onto the response headers. This applies to
@@ -203,5 +216,84 @@ mod tests {
         let (parts, _) = http::Request::builder().body(()).unwrap().into_parts();
         let ctx = resolve_tenant_context(&parts);
         assert!(ctx.tenant_id.is_default());
+    }
+
+    #[test]
+    fn request_id_is_sanitized_and_rejects_unsafe_values() {
+        assert_eq!(sanitize_request_id("  req-123  "), Some("req-123".to_string()));
+        assert_eq!(sanitize_request_id(""), None);
+        assert_eq!(sanitize_request_id("bad id"), None);
+        assert_eq!(sanitize_request_id("bad\nid"), None);
+        assert_eq!(sanitize_request_id(&"a".repeat(MAX_REQUEST_ID_LEN + 1)), None);
+    }
+
+    #[tokio::test]
+    async fn middleware_propagates_tenant_and_request_id() {
+        use axum::body::Body;
+        use axum::middleware::from_fn;
+        use axum::routing::get;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        async fn handler(req: Request) -> Response {
+            let ctx = req
+                .extensions()
+                .get::<TenantContext>()
+                .cloned()
+                .expect("tenant context extension");
+            let rid = req
+                .extensions()
+                .get::<RequestId>()
+                .cloned()
+                .expect("request id extension");
+            Response::builder()
+                .header("x-seen-tenant", ctx.tenant_id.as_str())
+                .header("x-seen-request-id", rid.0)
+                .body(Body::empty())
+                .unwrap()
+        }
+
+        let app = Router::new()
+            .route("/", get(handler))
+            .layer(from_fn(tenant_context_middleware));
+
+        let request = Request::builder()
+            .uri("/")
+            .header(TENANT_HEADER, "acme-1")
+            .header(REQUEST_ID_HEADER, "req-abc")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.headers().get("x-seen-tenant").unwrap(), "acme-1");
+        assert_eq!(response.headers().get("x-seen-request-id").unwrap(), "req-abc");
+        assert_eq!(response.headers().get(REQUEST_ID_HEADER).unwrap(), "req-abc");
+    }
+
+    #[tokio::test]
+    async fn middleware_ignores_unsafe_request_id() {
+        use axum::body::Body;
+        use axum::middleware::from_fn;
+        use axum::routing::get;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        async fn handler(req: Request) -> Response {
+            assert!(req.extensions().get::<RequestId>().is_none());
+            Response::new(Body::empty())
+        }
+
+        let app = Router::new()
+            .route("/", get(handler))
+            .layer(from_fn(tenant_context_middleware));
+
+        let request = Request::builder()
+            .uri("/")
+            .header(REQUEST_ID_HEADER, "bad id")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert!(response.headers().get(REQUEST_ID_HEADER).is_none());
     }
 }

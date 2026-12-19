@@ -98,6 +98,55 @@ pub fn is_statement_timeout(err: &sqlx::Error) -> bool {
     }
 }
 
+/// Runs `f` inside a single explicit transaction, racing it against `cancel`
+/// (a future that resolves when the caller wants to abort). This is the
+/// building block for atomic batch processing: either every statement issued
+/// through the provided connection commits together, or none of them do.
+///
+/// On cancellation the transaction is rolled back and
+/// [`QueryTimeoutError::Cancelled`] is returned. Any database error rolls the
+/// transaction back and is surfaced as [`QueryTimeoutError::Database`].
+pub async fn run_in_transaction<T, F, Fut, C>(
+    pool: &PgPool,
+    cancel: C,
+    f: F,
+) -> Result<T, QueryTimeoutError>
+where
+    F: FnOnce(&mut sqlx::PgConnection) -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+    C: std::future::Future<Output = ()>,
+{
+    let mut conn = pool.acquire().await.map_err(QueryTimeoutError::Database)?;
+    let mut tx = sqlx::Acquire::begin(&mut *conn)
+        .await
+        .map_err(QueryTimeoutError::Database)?;
+
+    let result = {
+        let work_fut = f(&mut tx);
+        tokio::pin!(work_fut);
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                let _ = tx.rollback().await;
+                return Err(QueryTimeoutError::Cancelled);
+            }
+            res = &mut work_fut => res,
+        }
+    };
+
+    match result {
+        Ok(value) => {
+            tx.commit().await.map_err(QueryTimeoutError::Database)?;
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(QueryTimeoutError::Database(e))
+        }
+    }
+}
+
 /// Runs `fut` inside a transaction with a transaction-local `statement_timeout`
 /// of `timeout_ms`, racing it against `cancel` (a future that resolves when the
 /// caller wants to abort). The timeout is always scoped with `SET LOCAL` so it
@@ -551,6 +600,99 @@ mod tests {
             matches!(result, Err(QueryTimeoutError::Cancelled)),
             "expected cancellation, got {result:?}"
         );
+    }
+
+    #[sqlx::test]
+    async fn run_in_transaction_rolls_back_on_cancel(pool: PgPool) {
+        let result: Result<(), QueryTimeoutError> = run_in_transaction(
+            &pool,
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            },
+            |conn| {
+                Box::pin(async move {
+                    sqlx::query("CREATE TABLE cancel_rollback_probe (id INT)")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("SELECT pg_sleep(2)")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(QueryTimeoutError::Cancelled)),
+            "expected cancellation, got {result:?}"
+        );
+
+        // The table created before cancellation must not exist after rollback.
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+             WHERE table_name = 'cancel_rollback_probe')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("probe query must succeed");
+        assert!(!exists, "cancelled transaction must be rolled back");
+    }
+
+    #[sqlx::test]
+    async fn run_in_transaction_rolls_back_on_error(pool: PgPool) {
+        let result: Result<(), QueryTimeoutError> = run_in_transaction(
+            &pool,
+            std::future::pending::<()>(),
+            |conn| {
+                Box::pin(async move {
+                    sqlx::query("CREATE TABLE error_rollback_probe (id INT)")
+                        .execute(&mut *conn)
+                        .await?;
+                    Err(sqlx::Error::Protocol("simulated failure".into()))
+                })
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(QueryTimeoutError::Database(_))),
+            "expected database error, got {result:?}"
+        );
+
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+             WHERE table_name = 'error_rollback_probe')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("probe query must succeed");
+        assert!(!exists, "failed transaction must be rolled back");
+    }
+
+    #[sqlx::test]
+    async fn run_in_transaction_commits_on_success(pool: PgPool) {
+        run_in_transaction(
+            &pool,
+            std::future::pending::<()>(),
+            |conn| {
+                Box::pin(async move {
+                    sqlx::query("CREATE TABLE commit_probe (id INT)")
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await
+        .expect("transaction must commit");
+
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+             WHERE table_name = 'commit_probe')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("probe query must succeed");
+        assert!(exists, "successful transaction must be committed");
     }
 
     #[sqlx::test]

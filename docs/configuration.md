@@ -23,6 +23,7 @@ This file is **auto-generated** from `src/config.rs`. Do not edit it by hand —
 | `BEHIND_PROXY` | `false` | Set to true when running behind a reverse proxy so the real client IP is extracted from X-Forwarded-For. |
 | `RPC_CONNECT_TIMEOUT_SECS` | `5` | TCP connection timeout in seconds for RPC requests. |
 | `RPC_REQUEST_TIMEOUT_SECS` | `30` | Total request timeout in seconds for RPC calls. |
+| `RPC_TIMEOUT_SECS` | `30` | Bounded end-to-end timeout in seconds applied to every Stellar RPC request path (indexer polling, `getEvents`, `getLatestLedger`, health probes and HTTP handlers). Must exceed `RPC_CONNECT_TIMEOUT_SECS` and is clamped to a safe upper bound. |
 | `ALLOWED_ORIGINS` | `(empty)` | Comma-separated CORS allowed origins. Empty means same-origin only. `*` is only honoured in development, or when ALLOW_WILDCARD_CORS=true, and is always rejected in production-like environments. |
 | `ALLOW_WILDCARD_CORS` | `false` | Explicitly opt in to wildcard CORS (`ALLOWED_ORIGINS=*`) even when REQUIRE_AUTH=true. A startup warning is logged whenever wildcard CORS is active. |
 | `RATE_LIMIT_PER_MINUTE` | `60` | Maximum HTTP requests per IP per minute. Set to 0 to disable rate limiting. |
@@ -216,6 +217,7 @@ Variables marked with a feature flag only take effect when the binary is built w
 | `ALLOW_INSECURE_RPC` | bool | `false` | no | — | Allow HTTP and loopback/private RPC URLs. Local development only. |
 | `RPC_CONNECT_TIMEOUT_SECS` | integer | `5` | no | — | TCP connect timeout for RPC requests. |
 | `RPC_REQUEST_TIMEOUT_SECS` | integer | `30` | no | — | Total timeout for a single RPC request. |
+| `RPC_TIMEOUT_SECS` | integer | `30` | no | — | Bounded end-to-end timeout applied to every Stellar RPC request path (indexer polling, `getEvents`, `getLatestLedger`, health probes and HTTP handlers). Must be greater than `RPC_CONNECT_TIMEOUT_SECS`; values are clamped to a safe upper bound so no request can hang indefinitely. |
 | `RPC_MAX_EVENTS_PER_PAGE` | integer | `200` | no | — | Maximum events requested per `getEvents` page. |
 | `START_LEDGER` | integer | `0` | no | — | Ledger sequence to start indexing from. `0` starts from the latest ledger. |
 | `START_LEDGER_FALLBACK` | bool | `false` | no | — | When `START_LEDGER` is outside the RPC retention window, fall back to the oldest available ledger instead of failing. |
@@ -386,6 +388,16 @@ Event deduplication is coordinated through the database rather than in-process m
 - **Window.** Only events within `DEDUP_WINDOW_SECS` of the current time are considered duplicates. Events older than the window are treated as new, which keeps the fingerprint store bounded and allows legitimate re-emission of identical content after the window has elapsed.
 - **Compatibility.** With `ENABLE_CONTENT_DEDUP=false` (the default) behaviour is unchanged: every event returned by the RPC is inserted. Enabling the flag is safe to do on a running deployment — the first indexer to observe an event records its fingerprint, and any replica that observes the same event afterwards skips it. Disabling the flag stops new fingerprint checks but does not delete fingerprints already stored; they are pruned with the rest of the retention data.
 - **Operational notes.** Deduplication adds one indexed lookup per event, so expect a small increase in write latency when the flag is enabled. Fingerprint rows are subject to the same `RETENTION_DAYS` pruning as events, and the deduplication window should be kept well below the retention period so that pruning never removes a fingerprint that is still needed.
+
+### Idempotent event ingestion across RPC retries and restarts
+
+Event ingestion is idempotent regardless of RPC retries or process restarts. Each event is identified by its natural key (chain ID, ledger sequence, transaction hash and event index) and inserted with a conflict-tolerant write, so re-fetching the same ledger range after a retry, a fallback RPC endpoint switch, or a crash/restart never produces duplicate rows.
+
+- **Retry safety.** When an RPC call times out (see `RPC_TIMEOUT_SECS`) or fails and is retried, or when the indexer falls back to `STELLAR_RPC_FALLBACK_URLS`, any events already persisted from the previous attempt are skipped rather than re-inserted. The checkpoint is only advanced after a page is durably written, so a retry re-reads the same range safely.
+- **Restart safety.** The checkpoint is persisted in the database, not in memory. After a restart the indexer resumes from the last committed ledger and re-ingests any partially processed range without duplicating events that were already stored.
+- **Tenant isolation.** The natural key includes the tenant (`INDEXER_TENANT_ID` in multi-tenant mode), so identical events ingested for different tenants remain distinct and one tenant's retry can never suppress another tenant's event.
+- **Observability.** Duplicate skips are counted and logged at DEBUG level without event payloads or secrets, so operators can confirm idempotency is working without exposing sensitive data.
+- **Compatibility.** No API contract changes: responses, pagination and event ordering are unchanged. The behaviour applies to all ingestion paths, including multi-chain workers (`ADDITIONAL_CHAIN_IDS`).
 =======
 
 ## Encryption

@@ -615,6 +615,49 @@ impl EventHandler for ComposedHandler {
 }
 
 // ---------------------------------------------------------------------------
+// Batch validation (Issue #1721)
+// ---------------------------------------------------------------------------
+
+/// Validate an entire ledger batch as a unit before any event is persisted.
+///
+/// The validator is applied to every event in `events` in order.  If any event
+/// fails validation, the first [`AppError`] is returned and the caller must
+/// treat the whole batch as rejected — no partial writes may be committed.
+///
+/// This is the handler-level half of the atomic ledger batch contract: the
+/// indexer runs this check inside its write transaction so that a validation
+/// failure rolls back every event in the batch.
+pub fn validate_ledger_batch<V>(events: &[Event], validator: V) -> Result<(), AppError>
+where
+    V: Fn(&Event) -> Result<(), AppError>,
+{
+    for event in events {
+        validator(event)?;
+    }
+    Ok(())
+}
+
+/// Validate a ledger batch and report the index of the first failing event.
+///
+/// Returns `Ok(())` when every event validates, or
+/// `Err((index, AppError))` identifying the offending event so operators can
+/// diagnose the batch without logging event payloads.
+pub fn validate_ledger_batch_indexed<V>(
+    events: &[Event],
+    validator: V,
+) -> Result<(), (usize, AppError)>
+where
+    V: Fn(&Event) -> Result<(), AppError>,
+{
+    for (index, event) in events.iter().enumerate() {
+        if let Err(err) = validator(event) {
+            return Err((index, err));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Handler pipeline builder
 // ---------------------------------------------------------------------------
 
@@ -623,6 +666,7 @@ impl EventHandler for ComposedHandler {
 /// Stages are applied in the order they are added.
 pub struct HandlerPipeline {
     stages: Vec<Arc<dyn EventHandler>>,
+    batch_validator: Option<Arc<dyn Fn(&[Event]) -> Result<(), AppError> + Send + Sync>>,
 }
 
 impl HandlerPipeline {
@@ -630,7 +674,22 @@ impl HandlerPipeline {
     pub fn new<H: EventHandler + 'static>(base: H) -> Self {
         Self {
             stages: vec![Arc::new(base)],
+            batch_validator: None,
         }
+    }
+
+    /// Register a batch-level validator applied to a whole ledger batch before
+    /// any event is persisted.
+    ///
+    /// The validator runs once per batch via [`HandlerPipeline::handle_batch`];
+    /// if it rejects any event the whole batch is aborted so the enclosing
+    /// transaction rolls back.
+    pub fn validate_batch<V>(mut self, validator: V) -> Self
+    where
+        V: Fn(&[Event]) -> Result<(), AppError> + Send + Sync + 'static,
+    {
+        self.batch_validator = Some(Arc::new(validator));
+        self
     }
 
     /// Append a validation stage.
@@ -680,6 +739,28 @@ impl HandlerPipeline {
     /// Build the final [`ComposedHandler`].
     pub fn build(self) -> ComposedHandler {
         ComposedHandler::new(self.stages)
+    }
+
+    /// Process a ledger batch atomically with respect to validation.
+    ///
+    /// The batch validator (if any) runs over the full batch *before* any event
+    /// is handed to the pipeline stages.  A validation failure therefore
+    /// prevents every event in the batch from being persisted, allowing the
+    /// enclosing indexer transaction to roll back cleanly.
+    ///
+    /// Cancellation of the returned future propagates immediately: no further
+    /// events are processed and no partial state is reported as committed.
+    pub async fn handle_batch(&self, events: Vec<Event>) -> Result<Vec<HandlerResult>, AppError> {
+        if let Some(validator) = &self.batch_validator {
+            validator(&events)?;
+        }
+
+        let composed = ComposedHandler::new(self.stages.clone());
+        let mut results = Vec::with_capacity(events.len());
+        for event in events {
+            results.push(composed.handle(event).await?);
+        }
+        Ok(results)
     }
 }
 
@@ -979,6 +1060,86 @@ mod tests {
         let outside = cutoff - chrono::Duration::nanoseconds(1);
         let result = handler.handle(make_event_at(outside)).await.unwrap();
         assert!(matches!(result, HandlerResult::Skipped));
+    }
+
+    // -----------------------------------------------------------------------
+    // Batch validation / rollback (Issue #1721)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn batch_validation_rejects_whole_batch_when_one_event_invalid() {
+        let pipeline = HandlerPipeline::new(PassthroughHandler)
+            .validate_batch(|events: &[Event]| {
+                validate_ledger_batch(events, |e: &Event| {
+                    if e.ledger == 0 {
+                        Err(AppError::Validation("ledger must be > 0".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+            .build();
+
+        let batch = vec![
+            make_event("a", 1, 100, 0),
+            make_event("b", 0, 100, 1),
+            make_event("c", 1, 100, 2),
+        ];
+
+        let result = pipeline.handle_batch(batch).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_validation_accepts_valid_batch() {
+        let pipeline = HandlerPipeline::new(PassthroughHandler)
+            .validate_batch(|events: &[Event]| {
+                validate_ledger_batch(events, |e: &Event| {
+                    if e.ledger == 0 {
+                        Err(AppError::Validation("ledger must be > 0".into()))
+                    } else {
+                        Ok(())
+                    }
+                })
+            })
+            .build();
+
+        let batch = vec![make_event("a", 1, 100, 0), make_event("b", 2, 100, 1)];
+        let results = pipeline.handle_batch(batch).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, HandlerResult::Processed(_))));
+    }
+
+    #[tokio::test]
+    async fn batch_validation_handles_empty_batch() {
+        let pipeline = HandlerPipeline::new(PassthroughHandler)
+            .validate_batch(|events: &[Event]| validate_ledger_batch(events, |_| Ok(())))
+            .build();
+
+        let results = pipeline.handle_batch(Vec::new()).await.unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn indexed_batch_validation_reports_first_failing_index() {
+        let batch = vec![
+            make_event("a", 1, 100, 0),
+            make_event("b", 0, 100, 1),
+            make_event("c", 0, 100, 2),
+        ];
+
+        let err = validate_ledger_batch_indexed(&batch, |e: &Event| {
+            if e.ledger == 0 {
+                Err(AppError::Validation("ledger must be > 0".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(err.0, 1);
     }
 
     #[tokio::test]

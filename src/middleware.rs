@@ -1,6 +1,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     sync::OnceLock,
+    time::Duration,
 };
 
 use axum::{
@@ -342,6 +343,94 @@ where
     }
 }
 
+/// Environment variable holding the bounded timeout (in milliseconds) applied
+/// to every Stellar RPC request path.
+pub const STELLAR_RPC_TIMEOUT_MS_ENV: &str = "STELLAR_RPC_TIMEOUT_MS";
+
+/// Default bounded timeout for Stellar RPC request paths.
+pub const DEFAULT_STELLAR_RPC_TIMEOUT_MS: u64 = 10_000;
+
+/// Upper bound for the configured Stellar RPC timeout, so a misconfigured
+/// environment cannot disable the bound entirely.
+pub const MAX_STELLAR_RPC_TIMEOUT_MS: u64 = 120_000;
+
+/// Resolve the bounded timeout for Stellar RPC request paths from the
+/// environment, falling back to [`DEFAULT_STELLAR_RPC_TIMEOUT_MS`] and clamping
+/// to [`MAX_STELLAR_RPC_TIMEOUT_MS`].
+pub fn stellar_rpc_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let ms = std::env::var(STELLAR_RPC_TIMEOUT_MS_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .unwrap_or(DEFAULT_STELLAR_RPC_TIMEOUT_MS)
+            .min(MAX_STELLAR_RPC_TIMEOUT_MS);
+        Duration::from_millis(ms)
+    })
+}
+
+/// Tenant-scoped idempotency context attached to requests that may trigger
+/// Stellar RPC calls or event ingestion.
+///
+/// The context is derived from the resolved tenant identifier and the request
+/// ID so retries and process restarts can deduplicate ingestion work without
+/// crossing tenant boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyContext {
+    pub tenant_id: String,
+    pub request_id: String,
+}
+
+impl IdempotencyContext {
+    /// Build a deterministic idempotency key scoped to the tenant.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.tenant_id, self.request_id)
+    }
+}
+
+/// Header carrying the tenant identifier for tenant-scoped operations.
+pub const TENANT_ID_HEADER: &str = "x-tenant-id";
+
+/// Resolve the tenant identifier for a request.
+///
+/// Returns `None` when the header is missing or invalid so callers can reject
+/// the request rather than silently sharing state across tenants.
+pub fn resolve_tenant_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(TENANT_ID_HEADER)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|v| is_valid_request_id(v))
+        .map(str::to_owned)
+}
+
+/// Middleware that attaches the bounded Stellar RPC timeout and tenant-scoped
+/// idempotency context to requests.
+///
+/// The timeout is stored in the request extensions as [`Duration`] and the
+/// idempotency context as [`IdempotencyContext`]. Requests without a valid
+/// tenant header are passed through unchanged so existing API behavior is
+/// preserved; downstream RPC paths still receive the bounded timeout.
+pub async fn stellar_rpc_context_middleware(mut req: Request, next: Next) -> Response<Body> {
+    let timeout = stellar_rpc_timeout();
+    req.extensions_mut().insert(timeout);
+
+    let request_id = req
+        .extensions()
+        .get::<RequestId>()
+        .map(|r| r.as_str().to_owned())
+        .unwrap_or_else(|| resolve_request_id(req.headers()));
+    if let Some(tenant_id) = resolve_tenant_id(req.headers()) {
+        req.extensions_mut().insert(IdempotencyContext {
+            tenant_id,
+            request_id,
+        });
+    }
+
+    next.run(req).await
+}
+
 /// Returns true when the request path targets the Swagger UI.
 fn is_swagger_ui_path(path: &str) -> bool {
     path == "/docs" || path.starts_with("/docs/")
@@ -581,6 +670,106 @@ mod tests {
         let (header_id, body_id) = request_id_for("/api/stream", None).await;
         assert!(is_valid_request_id(&header_id));
         assert_eq!(body_id, format!("data: {}\n\n", header_id));
+    }
+
+    #[test]
+    fn stellar_rpc_timeout_is_bounded() {
+        let timeout = stellar_rpc_timeout();
+        assert!(timeout >= Duration::from_millis(1));
+        assert!(timeout <= Duration::from_millis(MAX_STELLAR_RPC_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn idempotency_context_is_tenant_scoped() {
+        let ctx = IdempotencyContext {
+            tenant_id: "tenant-a".to_owned(),
+            request_id: "req-1".to_owned(),
+        };
+        assert_eq!(ctx.key(), "tenant-a:req-1");
+        assert_ne!(
+            ctx.key(),
+            IdempotencyContext {
+                tenant_id: "tenant-b".to_owned(),
+                request_id: "req-1".to_owned(),
+            }
+            .key()
+        );
+    }
+
+    #[test]
+    fn invalid_tenant_header_is_ignored() {
+        let headers = headers_with(TENANT_ID_HEADER, "bad tenant");
+        assert!(resolve_tenant_id(&headers).is_none());
+        let headers = headers_with(TENANT_ID_HEADER, "tenant-a");
+        assert_eq!(resolve_tenant_id(&headers).as_deref(), Some("tenant-a"));
+    }
+
+    #[tokio::test]
+    async fn rpc_context_middleware_attaches_timeout_and_idempotency() {
+        use axum::response::IntoResponse;
+
+        async fn handler(req: Request) -> impl IntoResponse {
+            let timeout = req
+                .extensions()
+                .get::<Duration>()
+                .copied()
+                .expect("timeout extension should be present");
+            let ctx = req
+                .extensions()
+                .get::<IdempotencyContext>()
+                .expect("idempotency context should be present");
+            format!("{}:{}", timeout.as_millis(), ctx.key())
+        }
+
+        let router = Router::new()
+            .route("/api/rpc", get(handler))
+            .layer(middleware::from_fn(request_id_middleware))
+            .layer(middleware::from_fn(stellar_rpc_context_middleware));
+
+        let request = HttpRequest::builder()
+            .uri("/api/rpc")
+            .header(REQUEST_ID_HEADER, "req-1")
+            .header(TENANT_ID_HEADER, "tenant-a")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(
+            body,
+            format!("{}:tenant-a:req-1", stellar_rpc_timeout().as_millis())
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_context_middleware_without_tenant_preserves_behavior() {
+        use axum::response::IntoResponse;
+
+        async fn handler(req: Request) -> impl IntoResponse {
+            let has_timeout = req.extensions().get::<Duration>().is_some();
+            let has_ctx = req.extensions().get::<IdempotencyContext>().is_some();
+            format!("{}:{}", has_timeout, has_ctx)
+        }
+
+        let router = Router::new()
+            .route("/api/rpc", get(handler))
+            .layer(middleware::from_fn(stellar_rpc_context_middleware));
+
+        let request = HttpRequest::builder()
+            .uri("/api/rpc")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(String::from_utf8(body.to_vec()).unwrap(), "true:false");
     }
 
     #[tokio::test]

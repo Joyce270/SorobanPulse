@@ -126,6 +126,13 @@ impl DedupStore {
     /// Returns [`DedupOutcome::Inserted`] for exactly one caller even when many
     /// replicas race on the same identity, and [`DedupOutcome::Duplicate`] for
     /// all others. Identifiers are validated before any query is issued.
+    ///
+    /// The claim is idempotent across RPC retries and process restarts: the
+    /// identity is persisted in Postgres under a unique constraint, so a retry
+    /// or a restarted process observes [`DedupOutcome::Duplicate`] rather than
+    /// re-ingesting the event. The insert is conflict-tolerant
+    /// (`ON CONFLICT DO NOTHING`), so concurrent claims never surface a unique
+    /// violation to the caller.
     pub async fn claim(
         &self,
         tenant_id: &str,
@@ -152,6 +159,24 @@ impl DedupStore {
             Some(_) => DedupOutcome::Inserted,
             None => DedupOutcome::Duplicate,
         })
+    }
+
+    /// Claim an event identity, returning the stable outcome for ingestion.
+    ///
+    /// This is the ingestion-facing entry point: it validates the untrusted
+    /// identifiers, then performs the conflict-tolerant claim. Repeated calls
+    /// for the same `(tenant_id, tx_hash, contract_id, event_type)` — whether
+    /// from an RPC retry, a concurrent replica, or a restarted process — always
+    /// yield [`DedupOutcome::Duplicate`] after the first successful claim.
+    pub async fn claim_event(
+        &self,
+        tenant_id: &str,
+        tx_hash: &str,
+        contract_id: &str,
+        event_type: &str,
+    ) -> Result<DedupOutcome, DedupError> {
+        self.claim(tenant_id, tx_hash, contract_id, event_type)
+            .await
     }
 
     /// Returns `true` when the identity has already been claimed for `tenant_id`.
@@ -485,6 +510,68 @@ mod tests {
             let store = DedupStore::new(pool);
             let err = store
                 .claim("tenant", "bad tx", "CABC", "contract")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DedupError::Invalid(_)));
+        }
+
+        /// Regression coverage for Issue #1720: an RPC retry that re-delivers
+        /// the same event after a restart must be treated as a duplicate, while
+        /// a neighbouring identity (different event_type) is still accepted.
+        #[tokio::test]
+        async fn rpc_retry_after_restart_is_idempotent() {
+            let Some(pool) = test_pool().await else {
+                return;
+            };
+            let tenant = format!("tenant-{}", uuid::Uuid::new_v4());
+            let tx = format!("tx-{}", uuid::Uuid::new_v4());
+
+            let first_process = DedupStore::new(pool.clone());
+            assert_eq!(
+                first_process
+                    .claim_event(&tenant, &tx, "CABC", "contract")
+                    .await
+                    .unwrap(),
+                DedupOutcome::Inserted
+            );
+
+            // Simulate an RPC retry handled by a freshly restarted process.
+            let restarted = DedupStore::new(pool.clone());
+            assert_eq!(
+                restarted
+                    .claim_event(&tenant, &tx, "CABC", "contract")
+                    .await
+                    .unwrap(),
+                DedupOutcome::Duplicate
+            );
+            // A second retry is still a duplicate, never an error.
+            assert_eq!(
+                restarted
+                    .claim_event(&tenant, &tx, "CABC", "contract")
+                    .await
+                    .unwrap(),
+                DedupOutcome::Duplicate
+            );
+
+            // Neighbouring boundary: same tx_hash but a different event_type is
+            // a distinct identity and must still be ingested.
+            assert_eq!(
+                restarted
+                    .claim_event(&tenant, &tx, "CABC", "system")
+                    .await
+                    .unwrap(),
+                DedupOutcome::Inserted
+            );
+        }
+
+        #[tokio::test]
+        async fn claim_event_rejects_invalid_identifiers() {
+            let Some(pool) = test_pool().await else {
+                return;
+            };
+            let store = DedupStore::new(pool);
+            let err = store
+                .claim_event("tenant", "tx1", "CABC", "")
                 .await
                 .unwrap_err();
             assert!(matches!(err, DedupError::Invalid(_)));

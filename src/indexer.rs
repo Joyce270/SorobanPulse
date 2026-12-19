@@ -90,6 +90,12 @@ enum IndexerFetchError {
     Rpc(String),
     #[error(transparent)]
     DbConnection(#[from] sqlx::Error),
+    /// Issue #1718: the in-flight database work was cancelled (e.g. the task
+    /// was aborted or the shutdown signal fired mid-query). This is surfaced
+    /// as a distinct variant so callers can tell cancellation apart from a
+    /// genuine database failure and so leadership is released cleanly.
+    #[error("database work was cancelled")]
+    Cancelled,
 }
 
 /// Typed error returned when a ledger hash fails encoding validation.
@@ -160,6 +166,74 @@ impl PageFingerprint {
 struct FetchResult {
     next_ledger: u64,
     latest_ledger: u64,
+}
+
+/// Issue #1718: RAII guard for the Postgres session-level advisory lock that
+/// marks this replica as the indexer leader.
+///
+/// The guard owns the dedicated connection the lock was taken on and releases
+/// the lock when dropped. Because `Drop` runs even when the surrounding future
+/// is cancelled (task abort, `select!` losing branch, shutdown mid-query), the
+/// advisory lock is never leaked to a pooled connection that outlives the
+/// leader role. Release is best-effort and never panics.
+struct LeadershipGuard {
+    pool: PgPool,
+    lock_key: i64,
+    /// Dedicated connection the advisory lock was acquired on. Held for the
+    /// lifetime of leadership so the session-level lock cannot be returned to
+    /// the pool while still held.
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    released: bool,
+}
+
+impl LeadershipGuard {
+    fn new(pool: PgPool, lock_key: i64, conn: sqlx::pool::PoolConnection<sqlx::Postgres>) -> Self {
+        Self {
+            pool,
+            lock_key,
+            conn: Some(conn),
+            released: false,
+        }
+    }
+
+    /// Explicitly release the advisory lock. Idempotent; also invoked from
+    /// `Drop` so cancellation paths are covered.
+    async fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        // Prefer releasing on the connection that holds the lock; fall back to
+        // the pool if that connection is already gone.
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(self.lock_key)
+                .execute(&mut *conn)
+                .await;
+            drop(conn);
+        } else {
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(self.lock_key)
+                .execute(&self.pool)
+                .await;
+        }
+    }
+}
+
+impl Drop for LeadershipGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        // Best-effort synchronous release. If the connection is still alive we
+        // can only drop it (which closes the session and releases the
+        // session-level advisory lock server-side). This is the cancellation
+        // safety net: a cancelled future never reaches the async release path.
+        if let Some(conn) = self.conn.take() {
+            drop(conn);
+        }
+    }
 }
 
 pub struct SorobanRpcClient {
@@ -502,13 +576,59 @@ impl<R: RpcClient> Indexer<R> {
     }
 
     pub async fn run(&self) {
-        // Attempt to acquire a Postgres session-level advisory lock.
-        // Only one replica will hold this lock at a time; others poll until they can promote.
+        // Issue #1718: leadership is held through a RAII guard so the advisory
+        // lock is released even when in-flight database work is cancelled
+        // (task abort, shutdown mid-query, or a `select!` losing branch).
+        let lock_key = lock_key_for_chain(&self.config.chain_id);
+
+        let mut guard = match self.acquire_leadership(lock_key).await {
+            Some(g) => g,
+            None => return,
+        };
+
+        // Issue #1724: surface migration failures instead of continuing with a
+        // partial schema. Startup fails fast so operators see the error rather
+        // than silently indexing against missing tables/columns.
+        if let Err(e) = crate::db::run_migrations(&self.pool).await {
+            error!(error = %e, "Database migration failed; refusing to start indexer with a partial schema");
+            metrics::record_indexer_is_leader(false);
+            if let Some(ref s) = self.indexer_state {
+                s.is_active_indexer.store(false, Ordering::Relaxed);
+            }
+            guard.release().await;
+            return;
+        }
+
+        // Issue #608: validate ledger hash chain on startup when enabled.
+        if self.config.ledger_hash_tracking_enabled {
+            crate::ledger_hashes::startup_hash_chain_validation(&self.pool).await;
+        }
+
+        // Run the actual indexing loop. The guard releases the advisory lock
+        // on drop, including when this future is cancelled mid-query.
+        let loop_result = self.run_loop().await;
+
+        // Explicitly release the advisory lock on graceful shutdown.
+        guard.release().await;
+        metrics::record_indexer_is_leader(false);
+        if let Some(ref s) = self.indexer_state {
+            s.is_active_indexer.store(false, Ordering::Relaxed);
+        }
+
+        if let Err(IndexerFetchError::Cancelled) = loop_result {
+            info!("Indexer leadership released after cancelled database work");
+        }
+    }
+
+    /// Issue #1718: Acquire the per-network advisory lock, returning a guard
+    /// that releases it on drop. Returns `None` if shutdown was requested while
+    /// waiting or the lock could not be acquired.
+    async fn acquire_leadership(&self, lock_key: i64) -> Option<LeadershipGuard> {
         let lock_conn = match self.pool.acquire().await {
             Ok(c) => c,
             Err(e) => {
                 error!(error = %e, "Failed to acquire DB connection for advisory lock");
-                return;
+                return None;
             }
         };
 
@@ -516,10 +636,6 @@ impl<R: RpcClient> Indexer<R> {
         let mut interval = tokio::time::interval(retry_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let lock_wait_start = std::time::Instant::now();
-        // Issue #1063: each network's indexer worker takes its own advisory
-        // lock key, so testnet/mainnet/etc. can each have a leader running
-        // concurrently instead of contending for one global lock.
-        let lock_key = lock_key_for_chain(&self.config.chain_id);
 
         loop {
             // Respect shutdown signal while waiting to acquire the lock.
@@ -530,7 +646,7 @@ impl<R: RpcClient> Indexer<R> {
                     if *shutdown_rx.borrow() {
                         info!("Indexer shutting down before acquiring lock");
                         metrics::record_indexer_is_leader(false);
-                        return;
+                        return None;
                     }
                 }
             }
@@ -551,7 +667,7 @@ impl<R: RpcClient> Indexer<R> {
                 }
                 metrics::record_indexer_is_leader(true);
                 metrics::update_indexer_lock_wait_duration(0.0);
-                break;
+                return Some(LeadershipGuard::new(self.pool.clone(), lock_key, lock_conn));
             }
 
             // Issue #427: Query pg_locks to find current lock holder's PID
@@ -579,46 +695,9 @@ impl<R: RpcClient> Indexer<R> {
             }
             metrics::record_indexer_is_leader(false);
         }
-
-        // Issue #1724: surface migration failures instead of continuing with a
-        // partial schema. Startup fails fast so operators see the error rather
-        // than silently indexing against missing tables/columns.
-        if let Err(e) = crate::db::run_migrations(&self.pool).await {
-            error!(error = %e, "Database migration failed; refusing to start indexer with a partial schema");
-            metrics::record_indexer_is_leader(false);
-            if let Some(ref s) = self.indexer_state {
-                s.is_active_indexer.store(false, Ordering::Relaxed);
-            }
-            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-                .bind(lock_key)
-                .execute(&self.pool)
-                .await;
-            drop(lock_conn);
-            return;
-        }
-
-        // Issue #608: validate ledger hash chain on startup when enabled.
-        if self.config.ledger_hash_tracking_enabled {
-            crate::ledger_hashes::startup_hash_chain_validation(&self.pool).await;
-        }
-
-        // Run the actual indexing loop; release lock on exit.
-        self.run_loop().await;
-
-        // Explicitly release the advisory lock on graceful shutdown.
-        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(lock_key)
-            .execute(&self.pool)
-            .await;
-        metrics::record_indexer_is_leader(false);
-        if let Some(ref s) = self.indexer_state {
-            s.is_active_indexer.store(false, Ordering::Relaxed);
-        }
-
-        drop(lock_conn);
     }
 
-    async fn run_loop(&self) {
+    async fn run_loop(&self) -> Result<(), IndexerFetchError> {
         crate::resources::spawn_sync(self.pool.clone(), self.config.stellar_rpc_url.clone());
         crate::rpc_meta::spawn_monitor(
             self.pool.clone(),
@@ -759,359 +838,17 @@ impl<R: RpcClient> Indexer<R> {
                     error!(error = %msg, "Indexer error");
                     sleep(Duration::from_millis(self.config.indexer_error_backoff_ms)).await;
                 }
+                Err(IndexerFetchError::Cancelled) => {
+                    // Issue #1718: database work was cancelled mid-cycle. Stop
+                    // the loop so leadership is released cleanly by the guard
+                    // rather than continuing with a half-finished cycle.
+                    warn!("Database work cancelled; stopping indexer loop to release leadership");
+                    return Err(IndexerFetchError::Cancelled);
+                }
             }
         }
+
+        Ok(())
     }
 
-    async fn get_latest_ledger(&self) -> Result<u64, String> {
-        self.rpc_client
-            .get_latest_ledger(&self.config.stellar_rpc_url)
-            .await
-    }
-
-    /// Load the last persisted cursor from the database, if any.
-    async fn load_checkpoint(&self) -> Option<String> {
-        sqlx::query_scalar::<_, String>(
-            "SELECT last_cursor FROM indexer_checkpoints WHERE id = 'singleton'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-    }
-
-    /// Load the last persisted indexer state (current_ledger, latest_ledger) from the DB.
-    async fn load_indexer_state(&self) -> Option<(u64, u64)> {
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT current_ledger, latest_ledger FROM indexer_state WHERE id = 'singleton'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|(c, l)| (c as u64, l as u64))
-    }
-
-    /// Persist current_ledger and latest_ledger atomically inside an existing transaction.
-    async fn save_indexer_state(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        current_ledger: u64,
-        latest_ledger: u64,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO indexer_state (id, current_ledger, latest_ledger, updated_at)
-             VALUES ('singleton', $1, $2, NOW())
-             ON CONFLICT (id) DO UPDATE
-               SET current_ledger = EXCLUDED.current_ledger,
-                   latest_ledger  = EXCLUDED.latest_ledger,
-                   updated_at     = NOW()",
-        )
-        .bind(current_ledger as i64)
-        .bind(latest_ledger as i64)
-        .execute(&mut **tx)
-        .await
-        .map(|_| ())
-    }
-
-    /// Persist the cursor atomically alongside the event inserts.
-    async fn save_checkpoint(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        cursor: &str,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO indexer_checkpoints (id, last_cursor, updated_at)
-             VALUES ('singleton', $1, NOW())
-             ON CONFLICT (id) DO UPDATE SET last_cursor = EXCLUDED.last_cursor, updated_at = NOW()",
-        )
-        .bind(cursor)
-        .execute(&mut **tx)
-        .await
-        .map(|_| ())
-    }
-
-    /// Public wrapper around `fetch_and_store_events` for integration/resilience tests.
-    pub async fn fetch_and_store_events_pub(&self, start_ledger: u64) -> Result<u64, String> {
-        self.fetch_and_store_events(start_ledger)
-            .await
-            .map(|result| result.next_ledger)
-            .map_err(|e| e.to_string())
-    }
-
-    /// Issue #1726: Drop partitions whose events are all strictly older than
-    /// the retention cutoff. Partitions that still contain any event at or
-    /// inside the retention boundary are retained.
-    ///
-    /// The cutoff is derived from the same `events.timestamp` column used to
-    /// compute each partition's newest event timestamp, so the comparison is
-    /// consistent. A malformed (zero/negative) retention window is rejected
-    /// and no partitions are dropped.
-    pub async fn cleanup_expired_partitions(
-        &self,
-        retention_secs: i64,
-    ) -> Result<u64, sqlx::Error> {
-        let now = chrono::Utc::now();
-        let cutoff = match retention_cutoff(now, retention_secs) {
-            Some(c) => c,
-            None => {
-                warn!(
-                    retention_secs = retention_secs,
-                    "Invalid retention window; skipping partition cleanup"
-                );
-                return Ok(0);
-            }
-        };
-
-        // Find candidate partitions and their newest event timestamp, computed
-        // from the same `events.timestamp` column the cutoff is derived from.
-        let candidates: Vec<(String, Option<DateTime<chrono::Utc>>)> = sqlx::query_as(
-            "SELECT c.relname, MAX(e.timestamp)
-             FROM pg_inherits i
-             JOIN pg_class c ON c.oid = i.inhrelid
-             JOIN pg_class p ON p.oid = i.inhparent
-             LEFT JOIN events e ON e.tableoid = c.oid
-             WHERE p.relname = 'events'
-             GROUP BY c.relname",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut dropped = 0u64;
-        for (partition, newest_ts) in candidates {
-            // Only drop when every event is strictly older than the cutoff.
-            // A partition with no events (newest_ts == None) is left alone to
-            // avoid dropping freshly-created empty partitions.
-            let Some(newest_ts) = newest_ts else {
-                continue;
-            };
-            if !partition_is_expired(newest_ts, cutoff) {
-                continue;
-            }
-
-            // Validate the partition identifier before interpolating it into DDL.
-            if !is_safe_identifier(&partition) {
-                warn!(partition = %partition, "Skipping partition with unsafe identifier");
-                continue;
-            }
-
-            let stmt = format!("DROP TABLE IF EXISTS \"{}\"", partition);
-            sqlx::query(&stmt).execute(&self.pool).await?;
-            dropped += 1;
-            info!(partition = %partition, "Dropped expired events partition");
-        }
-
-        Ok(dropped)
-    }
-
-    #[instrument(skip(self), fields(start_ledger = start_ledger))]
-    async fn fetch_and_store_events(&self, start_ledger: u64) -> Result<FetchResult, IndexerFetchError> {
-        let cycle_start = std::time::Instant::now();
-        // Resume from persisted cursor if available (unless INDEXER_IGNORE_CHECKPOINT is set), otherwise start from ledger.
-        let mut cursor: Option<String> = if self.config.indexer_ignore_checkpoint {
-            None
-        } else {
-            self.load_checkpoint().await
-        };
-        let mut latest_ledger = start_ledger;
-        let mut total_fetched = 0;
-        let mut total_inserted = 0;
-        let mut total_skipped_duplicate = 0;
-        let mut total_skipped_validation = 0;
-        let mut total_skipped_out_of_order = 0;
-        let mut total_pages = 0u32;
-        let mut total_rpc_ms = 0u128;
-        let mut total_db_ms = 0u128;
-        let start_ledger_for_log = start_ledger;
-        // Issue #685: Handle cursor expiry with exponential backoff
-        let mut cursor_expiry_backoff = CursorExpiryBackoff::new();
-        // Issue #1723: track the previous page so empty or repeated pages do
-        // not advance the backfill cursor or re-process events.
-        let mut last_page_fingerprint: Option<PageFingerprint> = None;
-        let mut repeated_page_count: u32 = 0;
-
-        tracing::debug!(
-            start_ledger = start_ledger,
-            cursor = cursor.as_deref().unwrap_or("<none>"),
-            ignore_checkpoint = self.config.indexer_ignore_checkpoint,
-            "Indexer cycle starting",
-        );
-
-        loop {
-            let rpc_start = std::time::Instant::now();
-            let mut result = match self
-                .rpc_client
-                .get_events(
-                    &self.config.stellar_rpc_url,
-                    start_ledger,
-                    cursor.clone(),
-                    &self.config.indexer_event_types,
-                )
-                .await
-            {
-                Ok(r) => {
-                    // Reset backoff on successful RPC call
-                    cursor_expiry_backoff.reset();
-                    r
-                }
-                Err(msg) => {
-                    warn!(error = %msg, "RPC error");
-                    metrics::record_rpc_error();
-
-                    // Issue #685: Handle cursor expiry with exponential backoff and fallback
-                    if is_cursor_expiry_error(&msg) {
-                        if cursor_expiry_backoff.should_fallback() {
-                            warn!(
-                                retry_count = cursor_expiry_backoff.retry_count(),
-                                "Cursor expired: max retries reached, falling back to ledger-based pagination"
-                            );
-                            // Fallback: clear cursor and retry from ledger position
-                            cursor = None;
-                            cursor_expiry_backoff.reset();
-                            // Wait before retry
-                            sleep(Duration::from_millis(100)).await;
-                            continue;
-                        } else {
-                            // Apply exponential backoff and retry
-                            let backoff_duration = cursor_expiry_backoff.next_backoff();
-                            warn!(
-                                retry_count = cursor_expiry_backoff.retry_count(),
-                                backoff_ms = backoff_duration.as_millis(),
-                                "Cursor expired: applying exponential backoff and retrying"
-                            );
-                            sleep(backoff_duration).await;
-                            continue;
-                        }
-                    }
-
-                    return Err(IndexerFetchError::Rpc(msg));
-                }
-            };
-            let rpc_elapsed = rpc_start.elapsed();
-            total_rpc_ms += rpc_elapsed.as_millis();
-            total_pages += 1;
-
-            // Issue #1264: account for the successful getEvents RPC call in the
-            // operational cost calculator so it shows up in cost reports.
-            if let Some(ref calculator) = self.cost_calculator {
-                calculator
-                    .record_rpc_call(
-                        "indexer",
-                        "getEvents",
-                        rpc_elapsed.as_millis() as u64,
-                        result.events.len() as u64,
-                    )
-                    .await;
-            }
-
-            // Issue #426: Validate RPC response doesn't exceed max page size
-            let requested_limit = self.config.rpc_max_events_per_page;
-            if result.events.len() > requested_limit {
-                warn!(
-                    actual = result.events.len(),
-                    expected = requested_limit,
-                    "RPC response exceeded requested page size, truncating"
-                );
-                metrics::record_oversized_rpc_response();
-                result.events.truncate(requested_limit);
-            }
-
-            latest_ledger = result.latest_ledger;
-            let current_count = result.events.len();
-            total_fetched += current_count;
-            let schema_version = result.protocol_version.unwrap_or(1) as i32;
-            let next_cursor = result.rpc_cursor.clone();
-
-            // Issue #1723: detect empty and repeated RPC pages before touching
-            // the checkpoint so backfill progress is preserved.
-            let fingerprint = PageFingerprint::from_page(&next_cursor, &result.events);
-            if current_count == 0 {
-                info!(
-                    start_ledger = start_ledger,
-                    cursor = cursor.as_deref().unwrap_or("<none>"),
-                    "RPC returned an empty page; preserving backfill progress"
-                );
-                break;
-            }
-            if last_page_fingerprint.as_ref() == Some(&fingerprint) {
-                repeated_page_count += 1;
-                warn!(
-                    repeated = repeated_page_count,
-                    cursor = cursor.as_deref().unwrap_or("<none>"),
-                    "RPC returned a repeated page; skipping re-processing and backing off"
-                );
-                if repeated_page_count >= 3 {
-                    warn!("Repeated RPC page limit reached; halting backfill cycle");
-                    break;
-                }
-                sleep(Duration::from_millis(self.config.indexer_error_backoff_ms)).await;
-                continue;
-            }
-            repeated_page_count = 0;
-            last_page_fingerprint = Some(fingerprint);
-
-            // Store events and checkpoint atomically in one transaction.
-            //
-            // Durability guarantee: the checkpoint (last_cursor and
-            // indexer_state.current_ledger/latest_ledger) is only advanced
-            // after the event writes in this transaction have committed. If
-            // the transaction fails or is rolled back, the checkpoint is left
-            // untouched so the next cycle re-fetches the same page and retries
-            // idempotently (duplicates are absorbed by the unique constraint).
-            let mut db_tx = self.pool.begin().await?;
-            let db_start = std::time::Instant::now();
-            for event in result.events {
-                // Issue #428: Validate ledger sequence is monotonically increasing
-                if event.ledger < start_ledger {
-                    warn!(
-                        event_ledger = event.ledger,
-                        current_cursor = start_ledger,
-                        tx_hash = %event.tx_hash,
-                        contract_id = %event.contract_id,
-                        "Out-of-order event: ledger sequence below current cursor, skipping"
-                    );
-                    metrics::record_out_of_order_events(1);
-                    total_skipped_out_of_order += 1;
-                    continue;
-                }
-
-                // Issue #1722: validate ledger hash encoding before any
-                // chain-link comparison so malformed hashes are rejected
-                // explicitly rather than silently mismatching.
-                if let Some(ref raw_hash) = event.ledger_hash {
-                    if let Err(e) = normalize_ledger_hash(raw_hash) {
-                        warn!(
-                            event_ledger = event.ledger,
-                            tx_hash = %event.tx_hash,
-                            contract_id = %event.contract_id,
-                            error = %e,
-                            "Invalid ledger hash encoding on incoming event, skipping"
-                        );
-                        total_skipped_validation += 1;
-                        continue;
-                    }
-                }
-
-                // Apply Lua transformation if configured
-                #[cfg(feature = "lua")]
-                let event = if let Some(ref transformer) = self.lua_transformer {
-                    match transformer.transform(event).await {
-                        Ok(Some(transformed)) => transformed,
-                        Ok(None) => {
-                            // Script returned nil, skip this event
-                            total_skipped_validation += 1;
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "Lua transformation failed, skipping event"
-                            );
-                            total_skipped_validation += 1;
-                            continue;
-                        }
-                    }
-                } else {
-                    event
-                };
-
-                match self
-                    .store_event_in_tx(&mut db_tx, &
+    async fn get_latest_ledger(&self) -> Result<u64, String

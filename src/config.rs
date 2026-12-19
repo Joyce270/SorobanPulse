@@ -10,6 +10,8 @@ pub struct Config {
     pub shutdown_deregistration_delay_secs: u64,
     #[serde(default = "default_event_broadcast_capacity")]
     pub event_broadcast_capacity: usize,
+    #[serde(default = "default_stellar_rpc_timeout_secs")]
+    pub stellar_rpc_timeout_secs: u64,
 }
 
 fn default_shutdown_drain_timeout_secs() -> u64 {
@@ -24,6 +26,10 @@ fn default_event_broadcast_capacity() -> usize {
     1024
 }
 
+fn default_stellar_rpc_timeout_secs() -> u64 {
+    10
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -32,6 +38,7 @@ impl Default for Config {
             shutdown_drain_timeout_secs: default_shutdown_drain_timeout_secs(),
             shutdown_deregistration_delay_secs: default_shutdown_deregistration_delay_secs(),
             event_broadcast_capacity: default_event_broadcast_capacity(),
+            stellar_rpc_timeout_secs: default_stellar_rpc_timeout_secs(),
         }
     }
 }
@@ -47,5 +54,9 @@ impl Config {
 
     pub fn event_broadcast_capacity(&self) -> usize {
         self.event_broadcast_capacity
+    }
+
+    pub fn stellar_rpc_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stellar_rpc_timeout_secs)
     }
 }

@@ -287,7 +287,19 @@ pub enum IndexerError {
     /// indexer replicas / restarts.
     #[error("Event deduplication persistence failed")]
     DedupPersistenceFailed,
+
+    /// Database work was cancelled (e.g. shutdown or statement timeout) while
+    /// the indexer held leadership.  Leadership has been released cleanly so
+    /// another replica can take over.
+    #[error("Indexer database work was cancelled")]
+    DatabaseWorkCancelled,
+
+    /// A ledger batch contained at least one event that failed validation.
+    /// The whole batch was rolled back so no partial state is persisted.
+    #[error("Ledger batch rolled back: event validation failed")]
+    BatchValidationRolledBack,
 }
+=======
 
 /// Errors originating from webhook delivery.
 #[derive(Debug, Error)]
@@ -339,7 +351,15 @@ pub enum RpcError {
 
     #[error("Rate limited by upstream")]
     RateLimited,
+
+    /// The upstream RPC request exceeded its bounded timeout.
+    ///
+    /// The raw transport error is deliberately not included so that endpoint
+    /// URLs or credentials never reach logs or API responses.
+    #[error("RPC request timed out")]
+    Timeout,
 }
+=======
 
 /// Errors raised while constructing long-lived components (HTTP clients,
 /// in-memory filters, exporters). These replace the `expect()` calls that
@@ -666,9 +686,13 @@ impl AppError {
             AppError::Rpc(RpcError::RateLimited) => {
                 (StatusCode::TOO_MANY_REQUESTS, "UPSTREAM_RATE_LIMITED")
             }
+            AppError::Rpc(RpcError::Timeout) => {
+                (StatusCode::GATEWAY_TIMEOUT, "RPC_TIMEOUT")
+            }
             AppError::Rpc(_) | AppError::Http(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
             }
+=======
 
             AppError::Indexer(IndexerError::LockNotAcquired) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "INDEXER_LOCK_NOT_ACQUIRED")
@@ -685,7 +709,14 @@ impl AppError {
             AppError::Indexer(IndexerError::DedupPersistenceFailed) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "DEDUP_PERSISTENCE_FAILED")
             }
+            AppError::Indexer(IndexerError::DatabaseWorkCancelled) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "INDEXER_DATABASE_CANCELLED")
+            }
+            AppError::Indexer(IndexerError::BatchValidationRolledBack) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "LEDGER_BATCH_ROLLED_BACK")
+            }
             AppError::Indexer(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INDEXER_ERROR"),
+=======
 
             AppError::Webhook(WebhookError::InvalidEndpoint(_)) => {
                 (StatusCode::BAD_REQUEST, "INVALID_WEBHOOK_ENDPOINT")
@@ -770,7 +801,16 @@ impl AppError {
                 tracing::error!("Indexer error: event deduplication persistence failed");
                 ("event deduplication persistence failed".to_string(), None)
             }
+            AppError::Indexer(IndexerError::DatabaseWorkCancelled) => {
+                tracing::warn!("Indexer error: database work cancelled; leadership released");
+                ("indexer database work cancelled".to_string(), None)
+            }
+            AppError::Indexer(IndexerError::BatchValidationRolledBack) => {
+                tracing::warn!("Indexer error: ledger batch rolled back after validation failure");
+                ("ledger batch rolled back".to_string(), None)
+            }
             AppError::Indexer(e) => {
+=======
                 tracing::error!(error = %e, "Indexer error");
                 (e.to_string(), None)
             }
@@ -950,6 +990,10 @@ pub fn generate_error_docs() -> String {
     doc.push_str("| `Indexer(IndexerError::InvalidLedgerHash)` | 500 | INVALID_LEDGER_HASH | Stored ledger hash is not valid hex |\n");
     doc.push_str("| `Indexer(IndexerError::MigrationFailed)` | 500 | MIGRATION_FAILED | Schema migration failed; indexer halted |\n");
     doc.push_str("| `Indexer(IndexerError::DedupPersistenceFailed)` | 500 | DEDUP_PERSISTENCE_FAILED | Event deduplication state could not be persisted |\n");
+    doc.push_str("| `Indexer(IndexerError::DatabaseWorkCancelled)` | 503 | INDEXER_DATABASE_CANCELLED | Database work cancelled; indexer leadership released |\n");
+    doc.push_str("| `Indexer(IndexerError::BatchValidationRolledBack)` | 422 | LEDGER_BATCH_ROLLED_BACK | Ledger batch rolled back after an event failed validation |\n");
+    doc.push_str("| `Rpc(RpcError::Timeout)` | 504 | RPC_TIMEOUT | Upstream RPC request exceeded its bounded timeout |\n");
+=======
     doc.push_str("| `Webhook(WebhookError::InvalidEndpoint)` | 400 | INVALID_WEBHOOK_ENDPOINT | Invalid webhook URL |\n");
     doc.push_str("| `Webhook(WebhookError::SignatureMismatch)` | 401 | WEBHOOK_SIGNATURE_MISMATCH | HMAC signature mismatch |\n");
     doc.push_str("| `Subscription(SubscriptionError::NotFound)` | 404 | NOT_FOUND | Subscription not found |\n");
@@ -1295,4 +1339,59 @@ mod tests {
             Some("event deduplication persistence failed")
         );
     }
+
+    // Issue #1718: cancelled database work releases indexer leadership.
+
+    #[test]
+    fn database_work_cancelled_maps_to_503_with_stable_code() {
+        let e: AppError = IndexerError::DatabaseWorkCancelled.into();
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::SERVICE_UNAVAILABLE, "INDEXER_DATABASE_CANCELLED")
+        );
+        let problem = e.to_problem_detail(None);
+        assert_eq!(problem.status, 503);
+        assert_eq!(
+            problem.type_uri,
+            "https://sorobanpulse.dev/errors/indexer_database_cancelled"
+        );
+        assert_eq!(problem.detail.as_deref(), Some("indexer database work cancelled"));
+    }
+
+    // Issue #1719: bounded RPC timeouts surface a stable code.
+
+    #[test]
+    fn rpc_timeout_maps_to_504_with_stable_code() {
+        let e = AppError::Rpc(RpcError::Timeout);
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::GATEWAY_TIMEOUT, "RPC_TIMEOUT")
+        );
+        let problem = e.to_problem_detail(None);
+        assert_eq!(problem.status, 504);
+        assert_eq!(
+            problem.type_uri,
+            "https://sorobanpulse.dev/errors/rpc_timeout"
+        );
+        assert_eq!(problem.detail.as_deref(), Some("internal server error"));
+    }
+
+    // Issue #1721: partial ledger batches roll back on validation failure.
+
+    #[test]
+    fn batch_validation_rolled_back_maps_to_422_with_stable_code() {
+        let e: AppError = IndexerError::BatchValidationRolledBack.into();
+        assert_eq!(
+            e.status_and_code(),
+            (StatusCode::UNPROCESSABLE_ENTITY, "LEDGER_BATCH_ROLLED_BACK")
+        );
+        let problem = e.to_problem_detail(None);
+        assert_eq!(problem.status, 422);
+        assert_eq!(
+            problem.type_uri,
+            "https://sorobanpulse.dev/errors/ledger_batch_rolled_back"
+        );
+        assert_eq!(problem.detail.as_deref(), Some("ledger batch rolled back"));
+    }
 }
+=======

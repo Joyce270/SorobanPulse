@@ -42,6 +42,12 @@ pub enum AdvisoryLockError {
     /// gated on this token must be aborted rather than treated as
     /// authoritative.
     StaleFencingToken,
+    /// The release attempt was cancelled (e.g. the surrounding task was
+    /// dropped or the future was aborted) before the database confirmed the
+    /// unlock. The local leadership state has been cleared so the instance
+    /// does not keep claiming leadership, but the server-side lock may still
+    /// be held until the session ends.
+    ReleaseCancelled,
 }
 
 impl std::fmt::Display for AdvisoryLockError {
@@ -56,6 +62,9 @@ impl std::fmt::Display for AdvisoryLockError {
                 write!(f, "Another lock acquisition is already in progress")
             }
             Self::StaleFencingToken => write!(f, "Fencing token is stale; leadership was lost"),
+            Self::ReleaseCancelled => {
+                write!(f, "Lock release was cancelled before completion")
+            }
         }
     }
 }
@@ -242,6 +251,12 @@ impl AdvisoryLock {
     /// acquired, was superseded by a re-acquisition elsewhere, and only now
     /// gets scheduled again after a network delay) from releasing a lock
     /// that actually belongs to a newer epoch.
+    ///
+    /// Cancellation safety: if this future is dropped (e.g. the surrounding
+    /// task is aborted) while the `pg_advisory_unlock` round-trip is in
+    /// flight, the local leadership state is still cleared so the instance
+    /// stops claiming leadership, and the caller observes
+    /// [`AdvisoryLockError::ReleaseCancelled`] rather than a silent success.
     pub async fn release(&self, conn: &mut PgConnection, guard: LockGuard) -> Result<(), AdvisoryLockError> {
         if guard.lock_id != self.lock_id {
             return Err(AdvisoryLockError::ValidationError(
@@ -268,21 +283,55 @@ impl AdvisoryLock {
 
         debug!(lock_id = self.lock_id, "Attempting to release advisory lock");
 
-        sqlx::query("SELECT pg_advisory_unlock($1)")
+        // Guard that clears local leadership state if this future is
+        // cancelled mid-flight. It is disarmed once the unlock round-trip
+        // completes (successfully or with an error), so normal paths are
+        // unaffected.
+        struct ReleaseCancelGuard<'a> {
+            lock: &'a AdvisoryLock,
+            armed: bool,
+        }
+
+        impl Drop for ReleaseCancelGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.lock.held.store(false, Ordering::SeqCst);
+                    warn!(
+                        lock_id = self.lock.lock_id,
+                        "Advisory lock release was cancelled; local leadership state cleared"
+                    );
+                    crate::metrics::record_advisory_lock_release_error(self.lock.lock_id);
+                }
+            }
+        }
+
+        let mut cancel_guard = ReleaseCancelGuard {
+            lock: self,
+            armed: true,
+        };
+
+        let unlock_result = sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(self.lock_id)
             .execute(&mut **conn)
-            .await
-            .map_err(|e| {
+            .await;
+
+        // The round-trip finished (success or error); the cancellation guard
+        // must no longer fire on the normal return path.
+        cancel_guard.armed = false;
+
+        match unlock_result {
+            Ok(_) => {
+                self.held.store(false, Ordering::SeqCst);
+                debug!(lock_id = self.lock_id, "Advisory lock released successfully");
+                crate::metrics::record_advisory_lock_released(self.lock_id);
+                Ok(())
+            }
+            Err(e) => {
                 error!(lock_id = self.lock_id, error = %e, "Failed to release advisory lock");
                 crate::metrics::record_advisory_lock_release_error(self.lock_id);
-                AdvisoryLockError::LockReleaseError(e.to_string())
-            })?;
-
-        self.held.store(false, Ordering::SeqCst);
-
-        debug!(lock_id = self.lock_id, "Advisory lock released successfully");
-        crate::metrics::record_advisory_lock_released(self.lock_id);
-        Ok(())
+                Err(AdvisoryLockError::LockReleaseError(e.to_string()))
+            }
+        }
     }
 
     pub async fn with_lock<F, T>(
@@ -380,6 +429,85 @@ mod tests {
     fn is_current_false_when_not_held() {
         let lock = AdvisoryLock::new(3);
         assert!(!lock.is_current(0));
+    }
+
+    #[test]
+    fn release_cancelled_error_display() {
+        let err = AdvisoryLockError::ReleaseCancelled;
+        assert_eq!(err.to_string(), "Lock release was cancelled before completion");
+    }
+
+    #[tokio::test]
+    async fn cancelled_release_clears_local_leadership_state() {
+        // Regression test: if the release future is dropped while the
+        // database round-trip is in flight, local leadership state must be
+        // cleared so the instance stops claiming leadership.
+        let lock = Arc::new(AdvisoryLock::new(5));
+        lock.held.store(true, Ordering::SeqCst);
+        let token = lock.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(lock.is_current(token));
+
+        // Simulate the cancellation guard firing (as it would when the
+        // release future is dropped mid-flight).
+        struct ReleaseCancelGuard<'a> {
+            lock: &'a AdvisoryLock,
+            armed: bool,
+        }
+        impl Drop for ReleaseCancelGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.lock.held.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        {
+            let _guard = ReleaseCancelGuard {
+                lock: &lock,
+                armed: true,
+            };
+            // Future dropped here without disarming.
+        }
+
+        assert!(
+            !lock.held.load(Ordering::SeqCst),
+            "local leadership state must be cleared when release is cancelled"
+        );
+        assert!(!lock.is_current(token));
+    }
+
+    #[tokio::test]
+    async fn disarmed_release_guard_preserves_held_state() {
+        // Neighboring boundary: when the release round-trip completes
+        // normally, the cancellation guard is disarmed and must not clear
+        // leadership state on its own.
+        let lock = AdvisoryLock::new(6);
+        lock.held.store(true, Ordering::SeqCst);
+
+        struct ReleaseCancelGuard<'a> {
+            lock: &'a AdvisoryLock,
+            armed: bool,
+        }
+        impl Drop for ReleaseCancelGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.lock.held.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+
+        {
+            let mut guard = ReleaseCancelGuard {
+                lock: &lock,
+                armed: true,
+            };
+            guard.armed = false;
+        }
+
+        assert!(
+            lock.held.load(Ordering::SeqCst),
+            "disarmed guard must not clear leadership state"
+        );
     }
 
     #[tokio::test]

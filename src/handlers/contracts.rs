@@ -1090,9 +1090,242 @@ pub struct ContractExistsParams {
     pub id: String,
 }
 
+// ============================================================================
+// Issue #1719: bounded timeouts for every Stellar RPC request path
+// ============================================================================
+
+/// Default upper bound (in milliseconds) applied to every Stellar RPC request
+/// issued from a handler path. Overridable via `STELLAR_RPC_TIMEOUT_MS`.
+pub const DEFAULT_STELLAR_RPC_TIMEOUT_MS: u64 = 10_000;
+
+/// Resolve the configured Stellar RPC timeout bound.
+///
+/// Values are clamped to a sane range (`1ms..=120_000ms`) so a malformed or
+/// hostile environment value can never disable the bound or hang a handler.
+pub fn stellar_rpc_timeout() -> std::time::Duration {
+    let ms: u64 = std::env::var("STELLAR_RPC_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_STELLAR_RPC_TIMEOUT_MS);
+    std::time::Duration::from_millis(ms.clamp(1, 120_000))
+}
+
+/// Error returned by [`StellarRpcClient`]. Deliberately carries no request
+/// payloads, headers, or credentials so it is safe to log and surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StellarRpcError {
+    /// The RPC request exceeded its bounded timeout.
+    Timeout,
+    /// The RPC request failed for a non-timeout reason.
+    Upstream(String),
+}
+
+impl std::fmt::Display for StellarRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StellarRpcError::Timeout => write!(f, "stellar rpc request timed out"),
+            StellarRpcError::Upstream(_) => write!(f, "stellar rpc request failed"),
+        }
+    }
+}
+
+impl std::error::Error for StellarRpcError {}
+
+impl From<StellarRpcError> for AppError {
+    fn from(err: StellarRpcError) -> Self {
+        match err {
+            // Predictable, retryable status for API consumers.
+            StellarRpcError::Timeout => AppError::ServiceUnavailable(
+                "stellar rpc request timed out".to_string(),
+            ),
+            StellarRpcError::Upstream(_) => {
+                AppError::Internal("stellar rpc request failed".to_string())
+            }
+        }
+    }
+}
+
+/// Shared wrapper that enforces a bounded timeout on every Stellar RPC request
+/// path used by handlers (Issue #1719).
+#[derive(Debug, Clone)]
+pub struct StellarRpcClient {
+    timeout: std::time::Duration,
+}
+
+impl StellarRpcClient {
+    /// Create a client using the configured bounded timeout.
+    pub fn new() -> Self {
+        Self {
+            timeout: stellar_rpc_timeout(),
+        }
+    }
+
+    /// Create a client with an explicit timeout bound.
+    pub fn with_timeout(timeout: std::time::Duration) -> Self {
+        Self { timeout }
+    }
+
+    /// The timeout bound applied to each request.
+    pub fn timeout(&self) -> std::time::Duration {
+        self.timeout
+    }
+
+    /// Execute an RPC request future under the bounded timeout.
+    ///
+    /// Timeouts map to [`StellarRpcError::Timeout`] (and therefore a
+    /// predictable `503` for API consumers); other failures map to
+    /// [`StellarRpcError::Upstream`] without leaking request details.
+    pub async fn request<F, T, E>(&self, fut: F) -> Result<T, StellarRpcError>
+    where
+        F: std::future::Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
+        match tokio::time::timeout(self.timeout, fut).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) => Err(StellarRpcError::Upstream("upstream error".to_string())),
+            Err(_) => Err(StellarRpcError::Timeout),
+        }
+    }
+}
+
+impl Default for StellarRpcClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// Issue #1720: idempotent event ingestion across RPC retries and restarts
+// ============================================================================
+
+/// Derive a stable, tenant-scoped idempotency key for an ingested event.
+///
+/// The key is a deterministic function of the tenant, contract, ledger,
+/// transaction hash, and event index, so RPC retries and process restarts
+/// produce the same key and conflict-tolerant inserts collapse duplicates.
+pub fn event_idempotency_key(
+    tenant_id: &str,
+    contract_id: &str,
+    ledger: i64,
+    tx_hash: &str,
+    event_index: i64,
+) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        tenant_id.trim(),
+        contract_id.trim().to_ascii_uppercase(),
+        ledger,
+        tx_hash.trim().to_ascii_lowercase(),
+        event_index
+    )
+}
+
+/// Persist an ingested event using a conflict-tolerant insert keyed on the
+/// derived idempotency key (Issue #1720).
+///
+/// Returns `Ok(true)` when a new row was inserted and `Ok(false)` when the
+/// event was already present (retry or restart replay).
+#[allow(clippy::too_many_arguments)]
+pub async fn ingest_event_idempotent(
+    pool: &sqlx::PgPool,
+    tenant_id: &str,
+    contract_id: &str,
+    ledger: i64,
+    tx_hash: &str,
+    event_index: i64,
+    event_type: &str,
+    payload: &Value,
+) -> Result<bool, AppError> {
+    let idempotency_key =
+        event_idempotency_key(tenant_id, contract_id, ledger, tx_hash, event_index);
+    let result = sqlx::query(
+        "INSERT INTO events \
+            (tenant_id, contract_id, ledger, tx_hash, event_index, event_type, payload, idempotency_key) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (idempotency_key) DO NOTHING",
+    )
+    .bind(tenant_id)
+    .bind(contract_id.trim().to_ascii_uppercase())
+    .bind(ledger)
+    .bind(tx_hash.trim().to_ascii_lowercase())
+    .bind(event_index)
+    .bind(event_type)
+    .bind(payload)
+    .bind(&idempotency_key)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stellar_rpc_client_returns_value_on_success() {
+        let client = StellarRpcClient::with_timeout(std::time::Duration::from_millis(50));
+        let result: Result<u32, StellarRpcError> = client
+            .request(async { Ok::<u32, String>(42) })
+            .await;
+        assert_eq!(result, Ok(42));
+    }
+
+    #[tokio::test]
+    async fn stellar_rpc_client_times_out_slow_requests() {
+        let client = StellarRpcClient::with_timeout(std::time::Duration::from_millis(10));
+        let result: Result<u32, StellarRpcError> = client
+            .request(async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok::<u32, String>(1)
+            })
+            .await;
+        assert_eq!(result, Err(StellarRpcError::Timeout));
+        let err: AppError = StellarRpcError::Timeout.into();
+        assert!(matches!(err, AppError::ServiceUnavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn stellar_rpc_client_maps_upstream_errors_without_leaking_details() {
+        let client = StellarRpcClient::with_timeout(std::time::Duration::from_millis(50));
+        let result: Result<u32, StellarRpcError> = client
+            .request(async { Err::<u32, String>("secret-token-xyz".to_string()) })
+            .await;
+        match result {
+            Err(StellarRpcError::Upstream(msg)) => {
+                assert!(!msg.contains("secret-token-xyz"));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stellar_rpc_timeout_is_bounded() {
+        let timeout = stellar_rpc_timeout();
+        assert!(timeout >= std::time::Duration::from_millis(1));
+        assert!(timeout <= std::time::Duration::from_millis(120_000));
+    }
+
+    #[test]
+    fn event_idempotency_key_is_stable_across_retries_and_restarts() {
+        let first = event_idempotency_key("tenant-a", " cabc ", 100, "ABCdef", 2);
+        let retry = event_idempotency_key("tenant-a", "CABC", 100, "abcdef", 2);
+        assert_eq!(first, retry);
+        assert_eq!(first, "tenant-a:CABC:100:abcdef:2");
+    }
+
+    #[test]
+    fn event_idempotency_key_is_tenant_scoped() {
+        let a = event_idempotency_key("tenant-a", "CABC", 100, "abcdef", 2);
+        let b = event_idempotency_key("tenant-b", "CABC", 100, "abcdef", 2);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn event_idempotency_key_distinguishes_event_index() {
+        let a = event_idempotency_key("tenant-a", "CABC", 100, "abcdef", 1);
+        let b = event_idempotency_key("tenant-a", "CABC", 100, "abcdef", 2);
+        assert_ne!(a, b);
+    }
 
     #[tokio::test]
     async fn invalidate_contract_specs_marks_summary_stale() {

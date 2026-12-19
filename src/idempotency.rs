@@ -55,6 +55,21 @@ pub trait IdempotencyStore: Send + Sync {
     fn get(&self, key: &str) -> Option<IdempotencyRecord>;
     fn put(&self, key: &str, record: IdempotencyRecord);
     fn remove_expired(&self);
+
+    /// Conflict-tolerant insert used for durable event ingestion.
+    ///
+    /// Returns `true` when this call created the record (i.e. the key was not
+    /// already present and unexpired) and `false` when an unexpired record
+    /// already existed, in which case the existing record is left untouched.
+    /// Implementations must be safe to call concurrently and across process
+    /// restarts so retried RPC deliveries become no-ops.
+    fn put_if_absent(&self, key: &str, record: IdempotencyRecord) -> bool {
+        if self.get(key).is_some() {
+            return false;
+        }
+        self.put(key, record);
+        true
+    }
 }
 
 /// Simple in-memory idempotency key store, suitable for single-instance
@@ -119,6 +134,21 @@ impl IdempotencyStore for InMemoryStore {
         if removed > 0 {
             extern crate metrics as m;
             m::counter!("soroban_pulse_idempotency_keys_expired_total").increment(removed as u64);
+        }
+    }
+
+    fn put_if_absent(&self, key: &str, record: IdempotencyRecord) -> bool {
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        match guard.get(key) {
+            Some(existing) if !existing.is_expired() => {
+                record_dedup_metric("conflict");
+                false
+            }
+            _ => {
+                guard.insert(key.to_string(), record);
+                record_dedup_metric("stored");
+                true
+            }
         }
     }
 }
@@ -230,6 +260,46 @@ impl IdempotencyStore for PostgresStore {
             extern crate metrics as m;
             m::counter!("soroban_pulse_idempotency_keys_expired_total").increment(removed);
         }
+    }
+
+    fn put_if_absent(&self, key: &str, record: IdempotencyRecord) -> bool {
+        let key = key.to_string();
+        let status_code = record.status_code as i32;
+        let body = record.body;
+        let created_at = record.created_at;
+        let ttl_secs = record.ttl.as_secs().max(1) as i64;
+        let inserted = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                // Expired rows are replaced; live rows are preserved so a
+                // retried delivery (even after a process restart) is a no-op.
+                sqlx::query(
+                    "INSERT INTO idempotency_keys (key, request_hash, response_body, status_code, created_at) \
+                     VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (key) DO UPDATE \
+                     SET request_hash = EXCLUDED.request_hash, \
+                         response_body = EXCLUDED.response_body, \
+                         status_code = EXCLUDED.status_code, \
+                         created_at = EXCLUDED.created_at \
+                     WHERE idempotency_keys.created_at < now() - ($6 * interval '1 second')",
+                )
+                .bind(&key)
+                .bind("")
+                .bind(&body)
+                .bind(status_code)
+                .bind(created_at)
+                .bind(ttl_secs)
+                .execute(&self.pool)
+                .await
+                .map(|r| r.rows_affected() > 0)
+                .unwrap_or(false)
+            })
+        });
+        if inserted {
+            record_dedup_metric("stored");
+        } else {
+            record_dedup_metric("conflict");
+        }
+        inserted
     }
 }
 
@@ -366,6 +436,49 @@ pub fn scoped_key(route: &str, idempotency_key: &str) -> String {
     format!("{route}:{idempotency_key}")
 }
 
+/// Compute a durable, tenant-scoped idempotency key for event ingestion.
+///
+/// The key is derived from the tenant, the event source/route and the
+/// caller-supplied event identifier so that:
+/// * two tenants using the same event id never collide (tenant isolation),
+/// * the same event redelivered by an RPC retry or after a process restart
+///   maps to the same key and is therefore a no-op,
+/// * the raw event id is not stored verbatim in the key (hashed).
+pub fn event_ingestion_key(tenant_id: &str, source: &str, event_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(source.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(event_id.as_bytes());
+    format!("event:{:x}", hasher.finalize())
+}
+
+/// Record an ingested event idempotently.
+///
+/// Returns `true` if this call claimed the event (first delivery) and `false`
+/// if the event was already ingested (retry / restart replay). The insert is
+/// conflict-tolerant, so concurrent deliveries of the same event result in
+/// exactly one `true`.
+pub fn claim_event(
+    store: &dyn IdempotencyStore,
+    tenant_id: &str,
+    source: &str,
+    event_id: &str,
+    ttl: Duration,
+) -> bool {
+    let key = event_ingestion_key(tenant_id, source, event_id);
+    store.put_if_absent(
+        &key,
+        IdempotencyRecord {
+            status_code: 200,
+            body: String::new(),
+            created_at: SystemTime::now(),
+            ttl,
+        },
+    )
+}
+
 /// Returns the current unix-epoch milliseconds, used by callers that want to
 /// display/report cache age alongside `IdempotencyRecord::created_at`.
 pub fn now_epoch_ms() -> u128 {
@@ -478,5 +591,99 @@ mod tests {
         // dedup_or_execute's internal `get` call also records a miss on first use.
         dedup_or_execute(&store, "present", DEFAULT_TTL, || (200, "ok".to_string()));
         assert!(store.hit_count() >= 1);
+    }
+
+    #[test]
+    fn put_if_absent_is_conflict_tolerant() {
+        let store = InMemoryStore::new();
+        let record = || IdempotencyRecord {
+            status_code: 200,
+            body: "first".to_string(),
+            created_at: SystemTime::now(),
+            ttl: DEFAULT_TTL,
+        };
+
+        assert!(store.put_if_absent("k", record()));
+        assert!(!store.put_if_absent("k", record()));
+        assert_eq!(store.get("k").unwrap().body, "first");
+    }
+
+    #[test]
+    fn put_if_absent_replaces_expired_record() {
+        let store = InMemoryStore::new();
+        store.put(
+            "k",
+            IdempotencyRecord {
+                status_code: 200,
+                body: "stale".to_string(),
+                created_at: SystemTime::now() - Duration::from_secs(10),
+                ttl: Duration::from_secs(1),
+            },
+        );
+
+        assert!(store.put_if_absent(
+            "k",
+            IdempotencyRecord {
+                status_code: 200,
+                body: "fresh".to_string(),
+                created_at: SystemTime::now(),
+                ttl: DEFAULT_TTL,
+            }
+        ));
+        assert_eq!(store.get("k").unwrap().body, "fresh");
+    }
+
+    #[test]
+    fn event_claim_is_idempotent_across_retries() {
+        let store = InMemoryStore::new();
+        assert!(claim_event(&store, "tenant-a", "rpc", "evt-1", DEFAULT_TTL));
+        assert!(!claim_event(&store, "tenant-a", "rpc", "evt-1", DEFAULT_TTL));
+    }
+
+    #[test]
+    fn event_claim_is_tenant_scoped() {
+        let store = InMemoryStore::new();
+        assert!(claim_event(&store, "tenant-a", "rpc", "evt-1", DEFAULT_TTL));
+        assert!(claim_event(&store, "tenant-b", "rpc", "evt-1", DEFAULT_TTL));
+        assert_ne!(
+            event_ingestion_key("tenant-a", "rpc", "evt-1"),
+            event_ingestion_key("tenant-b", "rpc", "evt-1")
+        );
+    }
+
+    #[test]
+    fn event_claim_is_source_scoped() {
+        let store = InMemoryStore::new();
+        assert!(claim_event(&store, "tenant-a", "rpc", "evt-1", DEFAULT_TTL));
+        assert!(claim_event(&store, "tenant-a", "webhook", "evt-1", DEFAULT_TTL));
+    }
+
+    #[test]
+    fn event_claim_does_not_leak_raw_event_id() {
+        let key = event_ingestion_key("tenant-a", "rpc", "secret-event-id");
+        assert!(!key.contains("secret-event-id"));
+        assert!(!key.contains("tenant-a"));
+    }
+
+    #[test]
+    fn event_claim_concurrent_deliveries_claim_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let store = Arc::new(InMemoryStore::new());
+        let claimed = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = Arc::clone(&store);
+            let claimed = Arc::clone(&claimed);
+            handles.push(std::thread::spawn(move || {
+                if claim_event(&store, "tenant-a", "rpc", "evt-race", DEFAULT_TTL) {
+                    claimed.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(claimed.load(Ordering::SeqCst), 1);
     }
 }
