@@ -115,6 +115,25 @@ export ADMIN_TOKEN=...                    # admin API key
 
 ### Step 1 — Confirm which channel is failing (≈1 min)
 
+For optional connectors, use the integration test endpoint and interpret the
+shared health/readiness contract:
+
+```bash
+curl -sS -X POST "$PULSE_URL/v1/subscriptions/<subscription-id>/test" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+- `health: "healthy"` and `readiness: "ready"` means the latest provider
+  probe succeeded.
+- `health: "unhealthy"` and `readiness: "not_ready"` means the provider
+  rejected the probe or the probe timed out.
+- `error: "connector probe timed out"` means the 10-second bound expired;
+  retry only after checking provider status and network egress.
+- `error: "connector probe failed"` means the provider request failed.
+
+The response deliberately omits provider payloads and transport details.
+Never put webhook credentials or signing data in runbook logs or tickets.
+
 Open the **Soroban Pulse** dashboard in Grafana (`docs/grafana-dashboard.json`)
 and check delivery success rate per channel. To add the panel ad hoc, use
 **Explore** with the Prometheus data source and run:

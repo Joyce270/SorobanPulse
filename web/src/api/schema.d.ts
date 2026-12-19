@@ -307,6 +307,14 @@ export interface operations {
         to_ledger?: number | null;
         /** @description Filter by first topic symbol */
         topic_sym?: string | null;
+        /** @description Filter by exact value of topic[0] */
+        topic_0?: string | null;
+        /** @description Filter by exact value of topic[1] */
+        topic_1?: string | null;
+        /** @description Filter by exact value of topic[2] */
+        topic_2?: string | null;
+        /** @description Filter by exact value of topic[3] */
+        topic_3?: string | null;
         /** @description Full-text search query for event_data */
         search?: string | null;
         /** @description Filter events by ledger hash */

@@ -93,6 +93,11 @@ pub struct QueryPlanCache {
     schema_version: Arc<AtomicU64>,
     /// Last schema change timestamp.
     last_schema_change: Arc<tokio::sync::Mutex<Option<std::time::SystemTime>>>,
+    /// Retention invalidation epoch — incremented when retention pruning or
+    /// partition drops invalidate cached plans (Issue #1763).
+    retention_epoch: Arc<AtomicU64>,
+    /// Last retention invalidation timestamp.
+    last_retention_invalidation: Arc<tokio::sync::Mutex<Option<std::time::SystemTime>>>,
 }
 
 impl QueryPlanCache {
@@ -132,6 +137,8 @@ impl QueryPlanCache {
             eviction_count,
             schema_version: Arc::new(AtomicU64::new(0)),
             last_schema_change: Arc::new(tokio::sync::Mutex::new(None)),
+            retention_epoch: Arc::new(AtomicU64::new(0)),
+            last_retention_invalidation: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -358,11 +365,15 @@ impl QueryPlanCache {
         let stats = self.get_cache_stats().await;
         let schema_version = self.schema_version.load(Ordering::Relaxed);
         let last_change = self.last_schema_change.lock().await.clone();
+        let retention_epoch = self.retention_epoch.load(Ordering::Relaxed);
+        let last_retention_invalidation = *self.last_retention_invalidation.lock().await;
 
         CacheDiagnostics {
             cache_stats: stats,
             schema_version,
             last_schema_change: last_change,
+            retention_epoch,
+            last_retention_invalidation,
             frequency_map_size: self.frequency_map.len(),
         }
     }
@@ -394,6 +405,80 @@ impl QueryPlanCache {
     pub fn reset_schema_version(&self) {
         self.schema_version.store(0, Ordering::Relaxed);
     }
+
+    /// Current retention invalidation epoch.
+    pub fn get_retention_epoch(&self) -> u64 {
+        self.retention_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Invalidate cached query plans affected by retention enforcement
+    /// (row pruning, partition drops, or retention policy changes) (Issue #1763).
+    ///
+    /// - When partitions are dropped or the retention policy changes, partition
+    ///   topology changes and all cached plans are invalidated.
+    /// - When only rows are pruned from `events`, only plans referencing
+    ///   `events` are invalidated so plans for unrelated tables remain warm.
+    /// - When nothing changed, this is a no-op returning `0`.
+    pub async fn invalidate_for_retention(
+        &self,
+        retention_days: u64,
+        dropped_partitions: &[String],
+        pruned_rows: u64,
+        policy_changed: bool,
+    ) -> usize {
+        if dropped_partitions.is_empty() && pruned_rows == 0 && !policy_changed {
+            return 0;
+        }
+
+        let epoch = self.retention_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut last = self.last_retention_invalidation.lock().await;
+            *last = Some(std::time::SystemTime::now());
+        }
+
+        if !dropped_partitions.is_empty() || policy_changed {
+            let approx = self
+                .frequency_map
+                .len()
+                .max(usize::try_from(self.cache.entry_count()).unwrap_or(usize::MAX));
+            self.cache.invalidate_all();
+            self.cache.run_pending_tasks().await;
+            info!(
+                retention_days,
+                dropped_partition_count = dropped_partitions.len(),
+                pruned_rows,
+                policy_changed,
+                retention_epoch = epoch,
+                "Invalidated all cached query plans after retention topology/policy change"
+            );
+            return approx;
+        }
+
+        // Targeted invalidation for `events` table plans when only rows were pruned.
+        let mut invalidated = 0usize;
+        let keys: Vec<String> = self
+            .frequency_map
+            .iter()
+            .filter(|entry| {
+                let q = entry.key().to_ascii_lowercase();
+                q.contains("from events") || q.contains("join events")
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in keys {
+            self.cache.invalidate(&key).await;
+            invalidated += 1;
+        }
+        self.cache.run_pending_tasks().await;
+        info!(
+            retention_days,
+            pruned_rows,
+            invalidated,
+            retention_epoch = epoch,
+            "Invalidated events query plans after retention pruning"
+        );
+        invalidated
+    }
 }
 
 /// Diagnostic information about cache state.
@@ -402,6 +487,8 @@ pub struct CacheDiagnostics {
     pub cache_stats: CacheStats,
     pub schema_version: u64,
     pub last_schema_change: Option<std::time::SystemTime>,
+    pub retention_epoch: u64,
+    pub last_retention_invalidation: Option<std::time::SystemTime>,
     pub frequency_map_size: usize,
 }
 
@@ -758,6 +845,70 @@ mod tests {
 
         assert_eq!(diags.schema_version, 0);
         assert!(diags.last_schema_change.is_none());
+        assert_eq!(diags.retention_epoch, 0);
+        assert!(diags.last_retention_invalidation.is_none());
         assert_eq!(diags.frequency_map_size, 0);
+    }
+
+    #[tokio::test]
+    async fn retention_invalidation_targets_events_plans_on_row_prune() {
+        let cache = QueryPlanCache::with_defaults();
+        let events_q = "SELECT * FROM events WHERE ledger >= $1".to_string();
+        let subs_q = "SELECT * FROM subscriptions WHERE id = $1".to_string();
+        let make_plan = |q: &str| QueryPlan {
+            query: q.to_string(),
+            plan_hash: query_hash(q),
+            estimated_cost: 10.0,
+            estimated_rows: 5.0,
+            actual_rows: None,
+            planning_time_ms: 0.2,
+            execution_time_ms: None,
+        };
+
+        cache.insert(events_q.clone(), make_plan(&events_q)).await;
+        cache.frequency_map.insert(events_q.clone(), 1);
+        cache.insert(subs_q.clone(), make_plan(&subs_q)).await;
+        cache.frequency_map.insert(subs_q.clone(), 1);
+
+        let invalidated = cache.invalidate_for_retention(30, &[], 500, false).await;
+        assert_eq!(invalidated, 1);
+        assert_eq!(cache.get_retention_epoch(), 1);
+        assert!(cache.get(&events_q).await.is_none());
+        assert!(cache.get(&subs_q).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn retention_invalidation_flushes_all_on_partition_drop() {
+        let cache = QueryPlanCache::with_defaults();
+        let subs_q = "SELECT * FROM subscriptions WHERE id = $1".to_string();
+        cache
+            .insert(
+                subs_q.clone(),
+                QueryPlan {
+                    query: subs_q.clone(),
+                    plan_hash: query_hash(&subs_q),
+                    estimated_cost: 10.0,
+                    estimated_rows: 5.0,
+                    actual_rows: None,
+                    planning_time_ms: 0.2,
+                    execution_time_ms: None,
+                },
+            )
+            .await;
+        cache.frequency_map.insert(subs_q.clone(), 1);
+
+        let dropped = vec!["events_2025_01".to_string()];
+        let invalidated = cache.invalidate_for_retention(30, &dropped, 0, false).await;
+        assert!(invalidated >= 1);
+        assert_eq!(cache.get_retention_epoch(), 1);
+        assert!(cache.get(&subs_q).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn retention_invalidation_noop_when_nothing_pruned() {
+        let cache = QueryPlanCache::with_defaults();
+        let invalidated = cache.invalidate_for_retention(30, &[], 0, false).await;
+        assert_eq!(invalidated, 0);
+        assert_eq!(cache.get_retention_epoch(), 0);
     }
 }

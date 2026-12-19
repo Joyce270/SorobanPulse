@@ -33,6 +33,10 @@ export interface ExplorerParams {
   from_ledger: string;
   to_ledger: string;
   topic_sym: string;
+  topic_0: string;
+  topic_1: string;
+  topic_2: string;
+  topic_3: string;
   search: string;
   /** Comma-separated list of hidden column ids */
   hidden_cols: string;
@@ -46,6 +50,10 @@ const DEFAULTS: ExplorerParams = {
   from_ledger: "",
   to_ledger: "",
   topic_sym: "",
+  topic_0: "",
+  topic_1: "",
+  topic_2: "",
+  topic_3: "",
   search: "",
   hidden_cols: "",
   density: "comfortable",
@@ -58,6 +66,10 @@ function readParams(sp: URLSearchParams): ExplorerParams {
     from_ledger: sp.get("from_ledger") ?? DEFAULTS.from_ledger,
     to_ledger:   sp.get("to_ledger")   ?? DEFAULTS.to_ledger,
     topic_sym:   sp.get("topic_sym")   ?? DEFAULTS.topic_sym,
+    topic_0:     sp.get("topic_0")     ?? DEFAULTS.topic_0,
+    topic_1:     sp.get("topic_1")     ?? DEFAULTS.topic_1,
+    topic_2:     sp.get("topic_2")     ?? DEFAULTS.topic_2,
+    topic_3:     sp.get("topic_3")     ?? DEFAULTS.topic_3,
     search:      sp.get("search")      ?? DEFAULTS.search,
     hidden_cols: sp.get("hidden_cols") ?? DEFAULTS.hidden_cols,
     density:     sp.get("density")     ?? DEFAULTS.density,
@@ -133,6 +145,10 @@ export default function EventsPage() {
     ...(p.from_ledger  ? { from_ledger: Number(p.from_ledger) }     : {}),
     ...(p.to_ledger    ? { to_ledger:   Number(p.to_ledger) }       : {}),
     ...(p.topic_sym    ? { topic_sym:   p.topic_sym }               : {}),
+    ...(p.topic_0      ? { topic_0:     p.topic_0 }                 : {}),
+    ...(p.topic_1      ? { topic_1:     p.topic_1 }                 : {}),
+    ...(p.topic_2      ? { topic_2:     p.topic_2 }                 : {}),
+    ...(p.topic_3      ? { topic_3:     p.topic_3 }                 : {}),
     ...(p.search       ? { search:      p.search }                  : {}),
   };
 
@@ -184,8 +200,18 @@ export default function EventsPage() {
     setSearchParams(buildSearchParams(next), { replace: true });
   }
 
-  const hasActiveFilters =
-    !!(p.contract_id || p.event_type || p.from_ledger || p.to_ledger || p.topic_sym || p.search);
+  const hasActiveFilters = !!(
+    p.contract_id ||
+    p.event_type ||
+    p.from_ledger ||
+    p.to_ledger ||
+    p.topic_sym ||
+    p.topic_0 ||
+    p.topic_1 ||
+    p.topic_2 ||
+    p.topic_3 ||
+    p.search
+  );
 
   // ── Column visibility ──────────────────────────────────────────────────────
 
